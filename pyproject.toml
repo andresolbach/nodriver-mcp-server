@@ -55,7 +55,7 @@ nodriver-mcp = "nodriver_mcp.cli:main"
 
 [dependency-groups]
 dev = [
-    "pytest>=8.0",
+    "pytest>=9.2.0",
 ]
 
 [tool.pytest.ini_options]
