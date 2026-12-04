@@ -125,6 +125,42 @@ def test_compact_paths_hide_non_network_payloads():
     assert server._compact_request_path("blob:https://app.test/private", "") == "blob:"
 
 
+@pytest.mark.parametrize("post", ["original body", None, "A" * 100_001], ids=["captured", "missing", "partial"])
+def test_redirect_hop_never_reads_bodies_from_reused_id(tabs, tmp_path, post):
+    select, _ = tabs
+
+    async def scenario():
+        tab = select()
+        await server.mark_network()
+        for path, body in (("/first", post), ("/final", "unrelated final body")):
+            await tab.handlers[cdp_net.RequestWillBeSent](SimpleNamespace(
+                request_id="reused", timestamp=1, type_="Fetch",
+                request=SimpleNamespace(url=f"https://app.test{path}", method="POST", post_data=body),
+                redirect_response=SimpleNamespace(status=307, headers={"Location": "/final"})
+                if path == "/final" else None,
+            ))
+        tab.send.reset_mock()
+        details = await server.get_network_request(reqid=0)
+        assert "Status: 307" in details and "Redirected to: https://app.test/final" in details
+        assert "Response body unavailable" in details and "unrelated final body" not in details
+        if post:
+            assert post[:20] in details
+
+        request_file = tmp_path / "request.txt"
+        response_file = tmp_path / "response.txt"
+        details = await server.get_network_request(
+            reqid=0, request_file_path=str(request_file), response_file_path=str(response_file)
+        )
+        if post == "original body":
+            assert request_file.read_text() == post
+        else:
+            assert "Request file not written" in details and not request_file.exists()
+        assert "Response file not written" in details and not response_file.exists()
+        tab.send.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
 def test_detail_and_saved_copy_use_original_tab_after_selection(tabs, monkeypatch, tmp_path):
     select, _ = tabs
 

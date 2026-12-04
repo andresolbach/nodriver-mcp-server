@@ -12,7 +12,7 @@ from nodriver_mcp import server
 def _node(node_id, role, name="", children=(), *, ignored=False, disabled=False):
     return SimpleNamespace(
         node_id=str(node_id), backend_dom_node_id=node_id, frame_id="",
-        role=SimpleNamespace(value=role), name=SimpleNamespace(value=name),
+        role=SimpleNamespace(value=role), name=SimpleNamespace(value=name), value=None,
         child_ids=[str(i) for i in children], ignored=ignored,
         properties=[SimpleNamespace(name="disabled", value=SimpleNamespace(value=True))]
         if disabled else [],
@@ -100,3 +100,40 @@ def test_empty_search_never_reads_the_page(monkeypatch):
     monkeypatch.setattr(server, "_active_tab", no_tab)
     with pytest.raises(server.ToolFailure, match="Supply a role"):
         asyncio.run(server.find_elements(name="   "))
+
+
+@pytest.mark.parametrize("target,loader", [("", "document"), ("main", "")])
+def test_unverified_document_stays_readable_but_has_no_actionable_uids(page, monkeypatch, target, loader):
+    page.target.target_id = target
+    read_tree = server._read_ax_tree
+
+    async def unverified_tree(tab, include_frames):
+        tree = await read_tree(tab, include_frames)
+        return tree._replace(loaders=dict.fromkeys(tree.nodes, loader))
+
+    monkeypatch.setattr(server, "_read_ax_tree", unverified_tree)
+    with pytest.raises(server.ToolFailure, match="Could not verify"):
+        asyncio.run(server.find_elements(role="button"))
+    snapshot = asyncio.run(server.take_snapshot())
+    assert 'button "Save changes"' in snapshot
+    assert "uid=" not in snapshot
+    assert not server._uid_to_element
+    server._uid_to_element["old"] = server._ElementRef(target, loader, 3)
+    with pytest.raises(ValueError, match="Unknown uid"):
+        asyncio.run(server._checked_backend_id(page, "old"))
+
+
+def test_snapshot_keeps_previously_shown_text_and_skipped_frame_uids(page):
+    fresh = asyncio.run(server.take_snapshot(include_frames=False))
+    assert "StaticText" not in fresh
+    assert 4 not in [ref.backend for ref in server._uid_to_element.values()]
+
+    found = asyncio.run(server.find_elements(role="StaticText", name="Save changes"))
+    text_uid = re.search(r"uid=(\S+)", found)[1]
+    found = asyncio.run(server.find_elements(role="link", name="Reply"))
+    frame_uid = re.search(r"uid=(\S+)", found)[1]
+    compact = asyncio.run(server.take_snapshot(include_frames=False))
+    assert f"uid={text_uid} " not in compact
+    assert f"uid={frame_uid} " not in compact
+    assert asyncio.run(server._checked_backend_id(page, text_uid)) == 4
+    assert asyncio.run(server._checked_backend_id(page, frame_uid)) == 12

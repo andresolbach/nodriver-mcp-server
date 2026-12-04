@@ -888,6 +888,7 @@ async def _auto_enable_network_collection(tab: uc.Tab) -> None:
                     str(k): str(v) for k, v in dict(getattr(event.request, "headers", None) or {}).items()
                 },
                 "post_data": post_data[:100_000] if post_data else None,
+                "post_data_truncated": bool(post_data and len(post_data) > 100_000),
                 "initiator": _compact_initiator(getattr(event, "initiator", None)),
                 # Filled in by the response-side handlers below. Until then the
                 # request is genuinely still in flight, and saying so is the point:
@@ -1663,9 +1664,13 @@ async def _eval_value(tab: uc.Tab, expression: str) -> Any:
 async def _checked_backend_id(tab: uc.Tab, uid: str) -> int:
     """Prevent a tab or navigation change from retargeting a saved node id."""
     ref = _uid_to_element.get(uid)
-    if ref is None or ref.target != _target_key(tab):
+    if ref is None or not ref.target or not ref.loader or ref.target != _target_key(tab):
         raise ValueError(f"Unknown uid '{uid}'. Repeat find_elements or take_snapshot in this tab.")
-    if ref.loader and not any(f["loader_id"] == ref.loader for f in await _frame_list(tab)):
+    try:
+        frames = await _frame_list(tab)
+    except Exception as exc:
+        raise ValueError(f"Could not verify the document for uid '{uid}'. Repeat the lookup.") from exc
+    if not any(f["loader_id"] == ref.loader for f in frames):
         raise ValueError(f"Unknown uid '{uid}'. The document changed; repeat find_elements or take_snapshot.")
     return ref.backend
 
@@ -4284,6 +4289,28 @@ async def get_network_request(
         for key in sorted(headers):
             lines.append(f"    {key}: {headers[key][:200]}")
 
+    if req.get("redirect_to"):
+        # Chrome reuses the same CDP request ID down the chain. Live body
+        # lookups would return later data under this earlier hop's URL.
+        post = req.get("post_data")
+        if request_file_path:
+            if post is None or req.get("post_data_truncated"):
+                lines.append("  Request file not written: no complete request body recorded for this redirect hop.")
+            else:
+                try:
+                    with open(request_file_path, "w", encoding="utf-8") as f:
+                        f.write(post)
+                    lines.append(f"  Request body saved to: {request_file_path}")
+                except OSError as e:
+                    lines.append(f"  Request file could not be written: {e}")
+        elif post is not None:
+            suffix = " …(truncated)" if len(post) > 5000 or req.get("post_data_truncated") else ""
+            lines.append(f"  Request body recorded for this hop: {post[:5000]}{suffix}")
+        lines.append("  Response body unavailable for this redirect hop.")
+        if response_file_path:
+            lines.append("  Response file not written.")
+        return "\n".join(lines)
+
     if req.get("type") == "WebSocket":
         frames = req.get("frames") or []
         if req.get("frames_dropped"):
@@ -5628,7 +5655,7 @@ async def _read_ax_tree(tab: uc.Tab, include_frames: bool) -> _AXTree:
 
 
 def _assign_ax_uids(
-    tab: uc.Tab, tree: _AXTree, keep_unsearched: bool = False
+    tab: uc.Tab, tree: _AXTree
 ) -> tuple[dict[str, str], dict[str, _ElementRef]]:
     """Share a stable identity across both the full snapshot and targeted searches."""
     global _snapshot_id
@@ -5641,7 +5668,7 @@ def _assign_ax_uids(
     # returned control inside its still-live document.
     retained = {
         uid: ref for uid, ref in _uid_to_element.items()
-        if keep_unsearched and ref.target == target and ref.loader in tree.unsearched_loaders
+        if ref.target == target and ref.loader in tree.unsearched_loaders
     }
     elements = retained.copy()
 
@@ -5654,7 +5681,7 @@ def _assign_ax_uids(
         # still holding silently retargets onto an unrelated element — a click
         # that reports success and hits the wrong thing.
         loader_id = tree.loaders.get(node.node_id, "")
-        has_identity = bool(frame_id or backend_id)
+        has_identity = bool(target and loader_id and (frame_id or backend_id))
         unique_id = f"{target}_{frame_id}_{loader_id}_{backend_id}"
 
         if has_identity and unique_id in _unique_id_to_mcp_id:
@@ -5670,7 +5697,7 @@ def _assign_ax_uids(
             seen_unique_ids.add(unique_id)
 
         # Record uid -> backend_node_id mapping for element resolution
-        if node.backend_dom_node_id:
+        if has_identity and node.backend_dom_node_id:
             assigned_uid = uid_map[node.node_id]
             elements[assigned_uid] = _ElementRef(target, loader_id, int(node.backend_dom_node_id))
 
@@ -5681,6 +5708,13 @@ def _assign_ax_uids(
         del _unique_id_to_mcp_id[k]
 
     return uid_map, elements
+
+
+def _publish_ax_elements(elements: dict[str, _ElementRef], shown: set[str]) -> None:
+    """Keep live references already shown, even if a later read folds or excludes them."""
+    visible = _uid_to_element.keys() | shown
+    _uid_to_element.clear()
+    _uid_to_element.update({uid: ref for uid, ref in elements.items() if uid in visible})
 
 
 def _ax_text(value: Any) -> str:
@@ -5754,7 +5788,9 @@ async def find_elements(
     tab = await _active_tab()
     tree = await _read_ax_tree(tab, include_frames)
     nodes, children = tree.nodes, tree.children
-    uids, elements = _assign_ax_uids(tab, tree, keep_unsearched=True)
+    if not _target_key(tab) or not any(tree.loaders.values()):
+        raise ToolFailure("Could not verify the current document. Retry find_elements once the page has loaded.")
+    uids, elements = _assign_ax_uids(tab, tree)
     parents = {child: parent for parent, kids in children.items() for child in kids}
     lines: list[str] = []
     matched_uids: set[str] = set()
@@ -5775,6 +5811,8 @@ async def find_elements(
         if len(lines) >= limit:
             continue
         uid = uids[node_id]
+        if uid not in elements:
+            raise ToolFailure("Could not verify a matching element's document. Retry find_elements once the page has loaded.")
         line = f"uid={uid} {node_role} {_quoted_ax_label(node_name)}"
         if any(str(getattr(p.name, "value", p.name)) == "disabled"
                and p.value and p.value.value in (True, "true") for p in (node.properties or [])):
@@ -5787,9 +5825,7 @@ async def find_elements(
 
     # Keep previously shown, still-live controls addressable across narrow
     # searches, without publishing any unshown node or retaining stale ids.
-    visible = _uid_to_element.keys() | matched_uids
-    _uid_to_element.clear()
-    _uid_to_element.update({uid: ref for uid, ref in elements.items() if uid in visible})
+    _publish_ax_elements(elements, matched_uids)
     summary = f"{total} match" if total == 1 else f"{total} matches"
     if total > len(lines):
         summary += f" (showing {len(lines)}; narrow the role or name)"
@@ -5988,11 +6024,12 @@ async def take_snapshot(
                         pval = pval[len(page_origin):] or "/"
                     props.append(f'{pname}="{pval}"')
 
-        uid = uid_map.get(node_id, "?")
-        if uid != "?":
+        uid = uid_map[node_id]
+        parts = []
+        if uid in elements:
             emitted_uids.add(uid)
+            parts.append(f"uid={uid}")
         indent = "  " * depth
-        parts = [f"uid={uid}"]
         if role and role != "none":
             parts.append(role)
         elif role == "none" and verbose:
@@ -6020,10 +6057,7 @@ async def take_snapshot(
         output_parts.append(_format_node(rid, 0))
     snapshot_text = "".join(output_parts)
 
-    _uid_to_element.clear()
-    _uid_to_element.update(
-        {uid: ref for uid, ref in elements.items() if uid in emitted_uids}
-    )
+    _publish_ax_elements(elements, emitted_uids)
 
     # file_path is the escape hatch for a page too large to put in the
     # conversation, so capping what gets written would leave no way to read a
