@@ -11,6 +11,9 @@
   line. The default still includes a snapshot.
 - `NODRIVER_TOOL_GROUPS` offers smaller navigation and network tool catalogs.
   Existing configurations continue to expose the full catalog.
+- If an owned Chrome process never opens its debugging endpoint on startup with
+  a temporary profile, the server cleans up that launch and tries once with a
+  fresh temporary profile.
 
 Tool count: 70 → 72.
 

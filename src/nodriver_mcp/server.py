@@ -256,6 +256,10 @@ async def _ensure_startup_tab(browser: uc.Browser, timeout: float = 5.0) -> uc.T
     return browser.tabs[0]
 
 
+class _ChromeStartupTimeout(RuntimeError):
+    """The owned process never exposed its debugging endpoint."""
+
+
 async def _start_owned_browser(config: uc.Config, *, grace_period: float = 15) -> uc.Browser:
     """Keep the original process handle even when nodriver's startup probe expires."""
     from nodriver.core.browser import ContraDict
@@ -270,14 +274,17 @@ async def _start_owned_browser(config: uc.Config, *, grace_period: float = 15) -
                 raise
         proc = browser._process
         logger.info("Waiting for Chrome PID %s to expose its debugging endpoint", proc.pid)
+        endpoint_ready = False
+        deadline = asyncio.timeout(grace_period)
         try:
-            async with asyncio.timeout(grace_period):
+            async with deadline:
                 while proc.returncode is None:
                     try:
                         info = await browser._http.get("version")
                     except OSError:
                         await asyncio.sleep(.2)
                         continue
+                    endpoint_ready = True
                     browser.info = ContraDict(info, silent=True)
                     browser.websocket_url = info["webSocketDebuggerUrl"]
                     await browser.attach()
@@ -285,9 +292,20 @@ async def _start_owned_browser(config: uc.Config, *, grace_period: float = 15) -
                     return browser
                 raise RuntimeError(f"Chrome PID {proc.pid} exited during startup (code {proc.returncode}).")
         except TimeoutError as exc:
-            raise RuntimeError(f"Chrome PID {proc.pid} did not become ready within the startup deadline.") from exc
-    except BaseException:
+            if not deadline.expired():
+                raise
+            if endpoint_ready:
+                raise RuntimeError(
+                    f"Chrome PID {proc.pid} exposed its debugging endpoint, "
+                    "but the connection did not finish starting within the deadline."
+                ) from exc
+            raise _ChromeStartupTimeout(
+                f"Chrome PID {proc.pid} did not become ready within the startup deadline."
+            ) from exc
+    except BaseException as exc:
         await _close_browser_and_profile(browser)
+        if isinstance(exc, _ChromeStartupTimeout) and browser._process.returncode is None:
+            raise RuntimeError(f"{exc} Could not confirm that Chrome exited.") from exc
         raise
 
 
@@ -427,12 +445,19 @@ async def _get_browser() -> uc.Browser:
                     browser_args.append("--restore-last-session")
             elif not data_dir:
                 browser_args.append("about:blank")
-            kwargs["browser_args"] = browser_args
-
-            config = uc.Config(**kwargs)
-            for path in unpacked:
-                config.add_extension(path)
-            _browser = await _start_owned_browser(config)
+            for attempt in range(2):
+                # nodriver mutates its config with the selected host, port and
+                # extension flags. A retry needs its own config and temp profile.
+                config = uc.Config(**kwargs, browser_args=browser_args.copy())
+                for path in unpacked:
+                    config.add_extension(path)
+                try:
+                    _browser = await _start_owned_browser(config)
+                    break
+                except _ChromeStartupTimeout as exc:
+                    if data_dir or attempt == 1:
+                        raise
+                    logger.warning("%s Retrying once with a fresh temporary profile.", exc)
 
             logger.info(
                 "Browser started (headless=%s, profile=%s)",
