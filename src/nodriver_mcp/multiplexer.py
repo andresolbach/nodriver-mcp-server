@@ -53,6 +53,36 @@ DEFAULT_BROWSER = "default"
 # Serves list_browsers; clients have no use for it and never see it.
 _HIDDEN_TOOLS = frozenset({"browser_status"})
 
+_COMMON_GROUP_TOOLS = {
+    "new_page", "navigate_page", "select_page", "list_pages", "close_page",
+    "list_browsers", "shutdown_browser",
+}
+_TOOL_GROUPS = {
+    "navigation": {
+        "find_elements", "click", "fill", "press_key", "select_option", "set_checked",
+        "scroll_page", "wait_for", "wait_for_selector", "take_snapshot",
+        "take_screenshot", "get_page_content", "query_selector",
+    },
+    "network": {"mark_network", "list_network_requests", "get_network_request"},
+}
+
+
+def _select_tools(setting: str) -> frozenset[str] | None:
+    """Resolve the public catalog once at startup so discovery stays stable."""
+    setting = setting.strip().lower()
+    if setting in ("", "all"):
+        return None
+    names = {name.strip() for name in setting.split(",")}
+    if names.difference(_TOOL_GROUPS):
+        raise ValueError(
+            f"Invalid NODRIVER_TOOL_GROUPS={setting!r}. Use navigation, network, "
+            "navigation,network or all."
+        )
+    return frozenset(_COMMON_GROUP_TOOLS).union(*(_TOOL_GROUPS[name] for name in names))
+
+
+_ENABLED_TOOLS = _select_tools(os.getenv("NODRIVER_TOOL_GROUPS", ""))
+
 # A tool call can legitimately take a while (slow page, long wait_for), but never
 # forever. Without a cap, one wedged Chrome would hang its caller indefinitely.
 _CALL_TIMEOUT_S = 300.0
@@ -613,6 +643,18 @@ async def _status(name: str) -> dict[str, Any] | None:
 
 def _instructions() -> str:
     """The single-browser instructions, plus how to use more than one."""
+    if _ENABLED_TOOLS is not None:
+        tips = [
+            "Open a page with new_page. An optional browser name selects an independent "
+            "Chrome session. Reuse the name across calls and release it with shutdown_browser."
+        ]
+        if "find_elements" in _ENABLED_TOOLS:
+            tips.append("Use find_elements for a known control, take_snapshot for an overview, "
+                        "and wait_for(include_snapshot=false) to confirm text after an action.")
+        if "mark_network" in _ENABLED_TOOLS:
+            tips.append("Call mark_network before the action, then list_network_requests(since=...) "
+                        "on the same tab. Use get_network_request for one request's details.")
+        return "\n".join(tips)
     return f"{(mcp.instructions or '').strip()}\n\n{_MULTI_BROWSER_INSTRUCTIONS}"
 
 
@@ -622,8 +664,13 @@ app: Server = Server("nodriver-mcp", instructions=_instructions())
 @app.list_tools()
 async def list_tools() -> list[types.Tool]:
     """Read from the local server, so no subprocess starts just to be listed."""
+    return await _tool_catalog(_ENABLED_TOOLS)
+
+
+async def _tool_catalog(enabled: frozenset[str] | None) -> list[types.Tool]:
     tools = [
-        _decorate(t) for t in await mcp.list_tools() if t.name not in _HIDDEN_TOOLS
+        _decorate(t) for t in await mcp.list_tools()
+        if t.name not in _HIDDEN_TOOLS and (enabled is None or t.name in enabled)
     ]
     return [*tools, _LIST_BROWSERS, _SHUTDOWN_BROWSER]
 
@@ -667,6 +714,9 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResul
     that through untouched, which is the only way a worker's structured output
     survives the trip without being rebuilt from its text.
     """
+    if _ENABLED_TOOLS is not None and name not in _ENABLED_TOOLS:
+        return _error(f"{name!r} is unavailable in this session's tool groups. "
+                      "Use tools/list to see the available tools.")
     args = dict(arguments or {})
     try:
         target = _validate_name(str(args.pop("browser", "") or DEFAULT_BROWSER))

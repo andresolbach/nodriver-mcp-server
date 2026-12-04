@@ -2,24 +2,29 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.andresolbach/nodriver-mcp-server",
   "title": "nodriver — Chrome browser automation",
-  "description": "Chrome automation via nodriver: 70 tools, isolated browsers, profiles and configurable startup.",
+  "description": "Chrome automation via nodriver: 72 tools, isolated browsers, profiles and configurable startup.",
   "repository": {
     "url": "https://github.com/andresolbach/nodriver-mcp-server",
     "source": "github"
   },
-  "version": "2.6.3",
+  "version": "2.7.0",
   "websiteUrl": "https://pypi.org/project/nodriver-mcp/",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "nodriver-mcp",
-      "version": "2.6.3",
+      "version": "2.7.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
+        {
+          "name": "NODRIVER_TOOL_GROUPS",
+          "description": "Tools to advertise: navigation, network, navigation,network, or all (default).",
+          "isRequired": false
+        },
         {
           "name": "NODRIVER_HEADLESS",
           "description": "Run Chrome headless (true/false). Default false.",

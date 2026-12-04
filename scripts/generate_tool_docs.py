@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from nodriver_mcp.multiplexer import (  # noqa: E402
     _LIST_BROWSERS,
     _SHUTDOWN_BROWSER,
-    list_tools as client_tools,
+    _tool_catalog,
 )
 from nodriver_mcp.server import mcp  # noqa: E402
 
@@ -38,11 +38,11 @@ CATEGORIES: list[tuple[str, list[str]]] = [
         "scroll_to_selector", "resize_page",
     ]),
     ("Reading the page", [
-        "take_snapshot", "take_screenshot", "get_page_content", "query_selector", "list_frames",
+        "find_elements", "take_snapshot", "take_screenshot", "get_page_content", "query_selector", "list_frames",
         "evaluate_script", "get_computed_styles", "save_pdf",
     ]),
     ("Network & console", [
-        "list_network_requests", "get_network_request", "capture_bodies", "search_bodies", "export_har",
+        "mark_network", "list_network_requests", "get_network_request", "capture_bodies", "search_bodies", "export_har",
         "block_resources",
         "list_console_messages", "get_console_message",
         "enable_console_collection", "disable_console_collection",
@@ -174,7 +174,7 @@ def render(tools) -> str:
 
 
 def main() -> None:
-    tools = asyncio.run(client_tools())
+    tools = asyncio.run(_tool_catalog(None))
     out = ROOT / "docs" / "TOOLS.md"
     out.parent.mkdir(exist_ok=True)
     out.write_text(render(tools), encoding="utf-8")

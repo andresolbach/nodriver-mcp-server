@@ -45,6 +45,21 @@ APP_JS = b"""function loadItems() {
 }
 """
 
+# Both controls have the same accessible name. Only their region identifies
+# which API result the user asked to load.
+CHOICES_PAGE = b"""<!doctype html><title>Results</title>
+<section aria-label="Orders"><button aria-label="Load more" onclick="load('orders')">+</button></section>
+<section aria-label="Invoices"><button aria-label="Load more" onclick="load('invoices')">+</button></section>
+<button hidden aria-label="Load more">+</button>
+<output id="result"></output>
+<script>
+async function load(kind) {
+    const response = await fetch('/api/' + kind + '?view=fixture-only');
+    const data = await response.json();
+    document.getElementById('result').textContent = 'Loaded ' + data.path;
+}
+</script>"""
+
 # A 1x1 transparent PNG.
 PIXEL = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
@@ -111,6 +126,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(b'{"token": "tok-7f3a9"}', "application/json")
         elif path == "/app.js":
             self._send(APP_JS, "text/javascript")
+        elif path == "/choices":
+            self._send(CHOICES_PAGE, "text/html")
         elif path == "/initiator":
             self._send(b"<!doctype html><html><body><script src='/app.js'></script></body></html>", "text/html")
         elif path == "/api/cors":
