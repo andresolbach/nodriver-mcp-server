@@ -173,7 +173,7 @@ def test_list_browsers_survives_a_browser_disappearing_mid_report():
         finally:
             mux._status = real_status
 
-        assert not result.isError, mux._text(result)
+        assert not result.is_error, mux._text(result)
         import json
 
         report = json.loads(mux._text(result))

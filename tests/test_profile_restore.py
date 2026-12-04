@@ -286,7 +286,7 @@ def test_startup_choice_survives_a_full_mcp_process_restart(tmp_path, monkeypatc
             url = site.base + "/saved-start-page"
             async with _Client() as client:
                 tools = await client.session.list_tools()
-                schema = next(t.inputSchema for t in tools.tools if t.name == "set_browser_flags")
+                schema = next(t.input_schema for t in tools.tools if t.name == "set_browser_flags")
                 assert "startup_mode" in schema["properties"]
                 assert "startup_urls" in schema["properties"]
                 reply = await client.call("set_browser_flags", startup_mode="urls", startup_urls=[url], restart=False)

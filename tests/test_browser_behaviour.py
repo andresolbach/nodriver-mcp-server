@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from nodriver_mcp.server import mcp
 
@@ -47,15 +47,7 @@ async def _call_checked(tool, /, **arguments) -> str:
     a later, misleading assertion about missing network traffic.
     """
     result = await mcp.call_tool(tool, arguments)
-    # Every tool here declares an output schema, so FastMCP hands back a
-    # (content, structured) pair rather than content alone.
-    if isinstance(result, tuple):
-        result = result[0]
-    if isinstance(result, dict):
-        return str(result.get("result", result))
-    return "\n".join(
-        getattr(block, "text", "") for block in result if getattr(block, "text", None)
-    )
+    return "\n".join(block.text for block in result.content if block.type == "text")
 
 
 def _run(scenario):
@@ -963,12 +955,12 @@ def test_page_text_that_says_error_is_not_a_failed_call():
         await _call("new_page", url="data:text/html,<p>Error: the site is down</p>")
         result = await mux.call_tool("get_page_content", {})
 
-        assert not result.isError, "reading a page that says Error was flagged as a failure"
+        assert not result.is_error, "reading a page that says Error was flagged as a failure"
         assert "Error: the site is down" in mux._text(result)
 
         # And a genuine failure on the same browser still is flagged.
         failed = await mux.call_tool("click", {"uid": "999_999"})
-        assert failed.isError
+        assert failed.is_error
         assert "unknown uid" in mux._text(failed)
 
     _run(scenario)

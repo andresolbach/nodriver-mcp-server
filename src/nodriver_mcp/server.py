@@ -22,7 +22,8 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Literal, NamedTuple
 
 import nodriver as uc
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
@@ -256,7 +257,11 @@ async def _ensure_startup_tab(browser: uc.Browser, timeout: float = 5.0) -> uc.T
     return browser.tabs[0]
 
 
-class _ChromeStartupTimeout(RuntimeError):
+class _ChromeStartupError(RuntimeError, ToolError):
+    """Report an expected Chrome launch or attachment failure to the client."""
+
+
+class _ChromeStartupTimeout(_ChromeStartupError):
     """The owned process never exposed its debugging endpoint."""
 
 
@@ -290,12 +295,12 @@ async def _start_owned_browser(config: uc.Config, *, grace_period: float = 15) -
                     await browser.attach()
                     await browser.update_targets()
                     return browser
-                raise RuntimeError(f"Chrome PID {proc.pid} exited during startup (code {proc.returncode}).")
+                raise _ChromeStartupError(f"Chrome PID {proc.pid} exited during startup (code {proc.returncode}).")
         except TimeoutError as exc:
             if not deadline.expired():
                 raise
             if endpoint_ready:
-                raise RuntimeError(
+                raise _ChromeStartupError(
                     f"Chrome PID {proc.pid} exposed its debugging endpoint, "
                     "but the connection did not finish starting within the deadline."
                 ) from exc
@@ -305,7 +310,7 @@ async def _start_owned_browser(config: uc.Config, *, grace_period: float = 15) -
     except BaseException as exc:
         await _close_browser_and_profile(browser)
         if isinstance(exc, _ChromeStartupTimeout) and browser._process.returncode is None:
-            raise RuntimeError(f"{exc} Could not confirm that Chrome exited.") from exc
+            raise _ChromeStartupError(f"{exc} Could not confirm that Chrome exited.") from exc
         raise
 
 
@@ -347,7 +352,7 @@ async def _get_browser() -> uc.Browser:
                 try:
                     _browser = await uc.start(host=host, port=port)
                 except Exception as e:
-                    raise RuntimeError(
+                    raise _ChromeStartupError(
                         f"Could not attach to a browser at {host}:{port} ({e}). "
                         "Start Chrome yourself with "
                         f"--remote-debugging-port={port} and a --user-data-dir, "
@@ -494,7 +499,7 @@ async def _get_browser() -> uc.Browser:
 # ---------------------------------------------------------------------------
 # MCP Server
 # ---------------------------------------------------------------------------
-mcp = FastMCP(
+mcp = MCPServer(
     "nodriver-mcp",
     instructions=inspect.cleandoc(
         """
@@ -546,7 +551,7 @@ mcp = FastMCP(
 )
 
 
-class ToolFailure(Exception):
+class ToolFailure(ToolError):
     """A tool tried to do its job and could not.
 
     Raised rather than returned, because MCP's `isError` is what tells a client
@@ -587,10 +592,10 @@ def tool(
             description=inspect.cleandoc(fn.__doc__ or ""),
             annotations=ToolAnnotations(
                 title=title,
-                readOnlyHint=read_only,
-                destructiveHint=destructive,
-                idempotentHint=idempotent,
-                openWorldHint=open_world,
+                read_only_hint=read_only,
+                destructive_hint=destructive,
+                idempotent_hint=idempotent,
+                open_world_hint=open_world,
             ),
         )(fn)
 

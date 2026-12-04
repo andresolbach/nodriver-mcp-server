@@ -9,7 +9,7 @@
 #
 # Exact versions used during testing are shown in the trailing comments.
 
-mcp>=1.30.0,<2      # tested: 1.30.0  — Model Context Protocol server SDK
+mcp>=2.3.0,<3      # tested: 2.3.0  — Model Context Protocol server SDK
 nodriver>=0.50.99   # tested: 0.50.99  — undetected Chrome automation (CDP backend)
 pillow>=13.0.0      # tested: 13.0.0  — screenshot/image handling
 tomli-w>=1.0.0      # tested: 1.2.0   — TOML config writing (Codex client)

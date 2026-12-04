@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from capture_site import CaptureSite
 from test_browser_behaviour import _FRAME_PAGE, _call_checked as _call, _run

@@ -28,7 +28,7 @@ def by_name(tools):
 
 
 def _params(tool) -> dict:
-    return (tool.inputSchema or {}).get("properties", {})
+    return (tool.input_schema or {}).get("properties", {})
 
 
 # ---------------------------------------------------------------------------
@@ -127,19 +127,19 @@ def test_every_tool_is_annotated(tools):
 def test_read_only_tools_are_marked(by_name):
     for name in ("take_snapshot", "list_pages", "get_cookies", "query_selector",
                  "audit_security", "inspect_storage", "search_bodies"):
-        assert by_name[name].annotations.readOnlyHint is True, name
+        assert by_name[name].annotations.read_only_hint is True, name
 
 
 def test_destructive_tools_are_marked(by_name):
     for name in ("delete_profile", "clear_cookies", "close_browser"):
-        assert by_name[name].annotations.destructiveHint is True, name
+        assert by_name[name].annotations.destructive_hint is True, name
 
 
 def test_read_only_tools_are_never_destructive(tools):
     both = [
         t.name
         for t in tools
-        if t.annotations and t.annotations.readOnlyHint and t.annotations.destructiveHint
+        if t.annotations and t.annotations.read_only_hint and t.annotations.destructive_hint
     ]
     assert both == []
 
@@ -206,7 +206,7 @@ def test_network_resource_types_use_real_cdp_values(by_name):
 
 def test_fill_form_elements_are_typed(by_name):
     """list[dict] would make the model guess the keys; a model publishes them."""
-    schema = by_name["fill_form"].inputSchema
+    schema = by_name["fill_form"].input_schema
     blob = json.dumps(schema)
     assert "$defs" in schema
     assert '"uid"' in blob and '"value"' in blob

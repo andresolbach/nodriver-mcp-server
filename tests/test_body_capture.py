@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 
 import pytest
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from capture_site import BIG_SHA256, CaptureSite
 from nodriver_mcp.server import _capture_filename
