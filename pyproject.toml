@@ -36,7 +36,7 @@ dependencies = [
 # cf_verify locates the Cloudflare checkbox visually, which needs opencv. It is
 # optional because everything else in the server works without it, and it is a
 # large dependency to impose on people who never touch a challenge page.
-cf = ["opencv-python>=4.10"]
+cf = ["opencv-python>=5.1.0.95"]
 
 [project.urls]
 Homepage = "https://github.com/andresolbach/nodriver-mcp-server"
