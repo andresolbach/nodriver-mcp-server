@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.6.3 — Chrome startup and session restore
+
+When a newly launched Chrome is slow to expose its debugging endpoint, the
+server gives that same process another 15 seconds to connect. Startup failures
+clean up the owned browser and preserve persistent profiles. Profiles created
+with restore_tabs=True now store that explicit choice in the profile startup
+configuration.
+
+Browser tests use temporary profile and session storage. The native restore
+test changes the setting through Chrome, and the WebSocket test uses a local
+echo server.
+
+Tool count: 70 (unchanged).
+
 ## 2.6.2 — refreshed browser dependencies and regular compatibility checks
 
 Updated the runtime requirements and lockfile to nodriver 0.50.99, MCP SDK

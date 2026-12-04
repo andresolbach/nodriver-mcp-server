@@ -70,3 +70,94 @@ def test_stale_blank_target_does_not_overwrite_an_open_page(tmp_path):
         assert sorted(t.url for t in browser.tabs) == sorted(urls)
 
     _run(scenario)
+
+@pytest.mark.slow
+def test_slow_debug_endpoint_recovers_on_original_chrome(tmp_path, monkeypatch):
+    from nodriver.core.browser import HTTPApi
+
+    original = HTTPApi.get
+    endpoints = []
+
+    async def delayed(self, endpoint):
+        if endpoint == "version":
+            endpoints.append((self.host, self.port))
+            if len(endpoints) <= 6:
+                raise ConnectionRefusedError("simulated slow Chrome startup")
+        return await original(self, endpoint)
+
+    monkeypatch.setattr(HTTPApi, "get", delayed)
+    monkeypatch.setenv("NODRIVER_USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("NODRIVER_HEADLESS", "true")
+
+    async def scenario():
+        try:
+            browser = await server._get_browser()
+            assert len(endpoints) >= 7 and len(set(endpoints)) == 1
+            assert await server._browser_alive(browser)
+        finally:
+            await server._stop_browser()
+
+    asyncio.run(scenario())
+
+
+def test_exited_chrome_reports_exit_code_and_preserves_profile(tmp_path, monkeypatch):
+    sentinel = tmp_path / "existing-data"
+    sentinel.write_text("keep")
+
+    class ExitedBrowser:
+        def __init__(self, config):
+            self.config = config
+            self.tabs = []
+            self._process = SimpleNamespace(pid=42, returncode=17)
+
+        async def start(self):
+            raise Exception("Failed to connect to browser")
+
+    monkeypatch.setattr(server.uc, "Browser", ExitedBrowser)
+    with pytest.raises(RuntimeError, match="PID 42 exited during startup .code 17"):
+        asyncio.run(server._start_owned_browser(server.uc.Config(user_data_dir=str(tmp_path))))
+    assert sentinel.read_text() == "keep"
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_unready_chrome_is_reaped_on_cancel_or_timeout(tmp_path, monkeypatch, cancel):
+    from unittest.mock import AsyncMock, Mock
+
+    probing = asyncio.Event()
+    process = SimpleNamespace(pid=43, returncode=None, terminate=Mock(), kill=Mock(), wait=AsyncMock())
+
+    async def stalled(endpoint):
+        probing.set()
+        await asyncio.Future()
+
+    class UnreadyBrowser:
+        def __init__(self, config):
+            self.config = config
+            self.tabs = []
+            self._process = process
+            self._http = SimpleNamespace(get=stalled)
+
+        async def start(self):
+            raise Exception("Failed to connect to browser")
+
+    monkeypatch.setattr(server.uc, "Browser", UnreadyBrowser)
+    sentinel = tmp_path / "existing-data"
+    sentinel.write_text("keep")
+
+    async def scenario():
+        task = asyncio.create_task(server._start_owned_browser(
+            server.uc.Config(user_data_dir=str(tmp_path)), grace_period=10 if cancel else .05,
+        ))
+        await asyncio.wait_for(probing.wait(), timeout=1)
+        if cancel:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(RuntimeError, match="PID 43 did not become ready"):
+                await task
+
+    asyncio.run(scenario())
+    process.terminate.assert_called_once()
+    process.wait.assert_awaited_once()
+    assert sentinel.read_text() == "keep"

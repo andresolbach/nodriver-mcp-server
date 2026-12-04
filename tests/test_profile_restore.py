@@ -6,7 +6,7 @@ import threading
 import pytest
 
 from nodriver_mcp import server
-from test_browser_behaviour import _call
+from test_browser_behaviour import _call, _call_checked
 
 
 async def _wait_for_restored_document(tab, url, timeout=10):
@@ -55,12 +55,20 @@ def test_chrome_continue_setting_restores_tabs_after_two_restarts(tmp_path, monk
             await _call("create_profile", name="restore", activate=True, restore_tabs=startup == "create_opt_in")
             prefs = profile / "Default" / "Preferences"
             if startup == "chrome_setting":
-                data = {"session": {"restore_on_startup": 1}}
-                prefs.write_text(json.dumps(data), encoding="utf-8")
+                # Chrome protects this preference. Exercise the same API its
+                # Settings page uses, so Chrome writes and signs it itself.
+                await _call_checked("new_page", url="chrome://settings/onStartup")
+                tab = await server._active_tab()
+                await _wait_for_restored_document(tab, "chrome://settings/onStartup")
+                assert await server._evaluate_value(
+                    tab, "new Promise(resolve => chrome.settingsPrivate.setPref("
+                    "'session.restore_on_startup', 1, '', resolve))", await_promise=True,
+                )
+                await _call_checked("navigate_page", url=urls[0])
             elif startup == "mcp_config":
                 await _call("set_browser_flags", startup_mode="restore", restart=False)
-            for url in urls:
-                await _call("new_page", url=url)
+            for url in (urls[1:] if startup == "chrome_setting" else urls):
+                await _call_checked("new_page", url=url)
             before_restart = await _call("list_pages")
             assert sorted(t.url for t in server._browser.tabs) == sorted(urls), before_restart
             tab = next(t for t in server._browser.tabs if t.url == urls[1])
@@ -178,6 +186,17 @@ def test_profile_starts_with_new_tab_by_default(tmp_path, monkeypatch, legacy):
             await _call("use_temp_profile")
 
     asyncio.run(scenario())
+
+
+def test_chrome_reset_does_not_erase_explicit_mcp_restore_choice(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "_PROFILES_DIR", str(tmp_path))
+    asyncio.run(_call_checked("create_profile", name="restore", restore_tabs=True))
+    profile = tmp_path / "restore"
+    prefs = profile / "Default" / "Preferences"
+    prefs.write_text('{"session":{"restore_on_startup":5},"unrelated":"keep"}', encoding="utf-8")
+    server._apply_profile_startup(str(profile))
+    assert server._restore_profile_tabs(str(profile))
+    assert json.loads(prefs.read_text(encoding="utf-8"))["unrelated"] == "keep"
 
 
 def test_creating_an_existing_profile_preserves_settings(tmp_path, monkeypatch):

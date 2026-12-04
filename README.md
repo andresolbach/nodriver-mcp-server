@@ -160,6 +160,7 @@ If you'd rather paste it yourself, this works in any MCP client (`claude_desktop
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `NODRIVER_STATE_DIR` | Directory for named profiles, saved sessions, captures and temporary-profile ownership records | `~/.nodriver-mcp` |
 | `NODRIVER_HEADLESS` | Headless mode (`true`/`false`) | `false` |
 | `NODRIVER_USER_DATA_DIR` | Explicit persistent Chrome profile dir (overrides the default) | Ephemeral temp profile, auto-deleted per session |
 | `NODRIVER_BROWSER_PATH` | Chrome executable path | Auto-detected |

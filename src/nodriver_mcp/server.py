@@ -43,7 +43,8 @@ _browser_lock = asyncio.Lock()
 # works as an explicit persistent override.
 _selected_profile_dir: str | None = None
 _selected_profile_name: str | None = None
-_PROFILES_DIR = os.path.join(os.path.expanduser("~"), ".nodriver-mcp", "profiles")
+_STATE_DIR = os.environ.get("NODRIVER_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".nodriver-mcp")
+_PROFILES_DIR = os.path.join(_STATE_DIR, "profiles")
 # Runtime overrides for the clean-launch flags (None -> use the env-var default).
 _enable_translate: bool | None = None
 _enable_extensions: bool | None = None
@@ -254,6 +255,41 @@ async def _ensure_startup_tab(browser: uc.Browser, timeout: float = 5.0) -> uc.T
     return browser.tabs[0]
 
 
+async def _start_owned_browser(config: uc.Config, *, grace_period: float = 15) -> uc.Browser:
+    """Keep the original process handle even when nodriver's startup probe expires."""
+    from nodriver.core.browser import ContraDict
+
+    browser = uc.Browser(config)
+    try:
+        try:
+            await browser.start()
+            return browser
+        except Exception as exc:
+            if "Failed to connect to browser" not in str(exc) or browser._process is None:
+                raise
+        proc = browser._process
+        logger.info("Waiting for Chrome PID %s to expose its debugging endpoint", proc.pid)
+        try:
+            async with asyncio.timeout(grace_period):
+                while proc.returncode is None:
+                    try:
+                        info = await browser._http.get("version")
+                    except OSError:
+                        await asyncio.sleep(.2)
+                        continue
+                    browser.info = ContraDict(info, silent=True)
+                    browser.websocket_url = info["webSocketDebuggerUrl"]
+                    await browser.attach()
+                    await browser.update_targets()
+                    return browser
+                raise RuntimeError(f"Chrome PID {proc.pid} exited during startup (code {proc.returncode}).")
+        except TimeoutError as exc:
+            raise RuntimeError(f"Chrome PID {proc.pid} did not become ready within the startup deadline.") from exc
+    except BaseException:
+        await _close_browser_and_profile(browser)
+        raise
+
+
 async def _get_browser() -> uc.Browser:
     """Start the browser on first tool call (lazy init, protected by mutex).
 
@@ -390,21 +426,10 @@ async def _get_browser() -> uc.Browser:
                 browser_args.append("about:blank")
             kwargs["browser_args"] = browser_args
 
-            if unpacked:
-                # Extensions have to go through a Config object — uc.start()
-                # has no keyword for them.
-                cfg = uc.Config(
-                    user_data_dir=kwargs.get("user_data_dir"),
-                    headless=headless,
-                    browser_executable_path=kwargs.get("browser_executable_path"),
-                    browser_args=browser_args,
-                )
-                for path in unpacked:
-                    cfg.add_extension(path)
-                _browser = await uc.start(config=cfg)
-                logger.info("Loaded %d unpacked extension(s)", len(unpacked))
-            else:
-                _browser = await uc.start(**kwargs)
+            config = uc.Config(**kwargs)
+            for path in unpacked:
+                config.add_extension(path)
+            _browser = await _start_owned_browser(config)
 
             logger.info(
                 "Browser started (headless=%s, profile=%s)",
@@ -2619,7 +2644,7 @@ async def _close_browser_and_profile(b: uc.Browser) -> None:
     main_conn = getattr(b, "connection", None)
     if main_conn is None and callable(getattr(b, "send", None)):
         main_conn = b
-    if main_conn is not None:
+    if main_conn is not None and getattr(main_conn, "socket", None) is not None:
         try:
             import nodriver.cdp.browser as cdp_browser
 
@@ -2647,7 +2672,7 @@ async def _close_browser_and_profile(b: uc.Browser) -> None:
     # 2. Terminate Chrome and wait for the process to actually be gone, so the
     #    profile below is not still held open when we try to remove it.
     proc = getattr(b, "_process", None)
-    if proc is not None:
+    if proc is not None and proc.returncode is None:
         for signal_it in (proc.terminate, proc.kill):
             try:
                 signal_it()
@@ -6053,7 +6078,7 @@ async def wait_for(
 # Session management helpers
 # ---------------------------------------------------------------------------
 
-_SESSIONS_DIR = os.path.join(os.path.expanduser("~"), ".nodriver-mcp", "sessions")
+_SESSIONS_DIR = os.path.join(_STATE_DIR, "sessions")
 
 
 def _ensure_sessions_dir() -> str:
@@ -6776,7 +6801,7 @@ async def block_resources(
 #     armed, so the first request of a new tab or a freshly started service
 #     worker is not missed.
 
-_CAPTURE_ROOT = os.path.join(os.path.expanduser("~"), ".nodriver-mcp", "captures")
+_CAPTURE_ROOT = os.path.join(_STATE_DIR, "captures")
 
 # Responses that never really end. Fetch.getResponseBody waits for the end, so
 # the page would receive nothing until then — an EventSource never. These are
@@ -9154,6 +9179,8 @@ async def create_profile(
         os.makedirs(default_dir, exist_ok=True)
         with open(os.path.join(default_dir, "Preferences"), "w", encoding="utf-8") as f:
             json.dump({"session": {"restore_on_startup": 1 if restore_tabs else 5}}, f)
+        if restore_tabs:
+            _write_profile_json(os.path.join(path, "nodriver-startup.json"), {"mode": "restore", "urls": []})
     msg = f"Profile '{safe}' {'already exists' if existed else 'created'} at {path}."
     if activate:
         await _restart_browser_with(path, safe)
@@ -9395,9 +9422,7 @@ _STALE_PROFILE_AGE_S = 2 * 60 * 60
 
 # One small file per live temp profile, so concurrent servers never contend over
 # a shared index and a crash cannot corrupt one.
-_PROFILE_CLAIMS_DIR = os.path.join(
-    os.path.expanduser("~"), ".nodriver-mcp", "temp-profiles"
-)
+_PROFILE_CLAIMS_DIR = os.path.join(_STATE_DIR, "temp-profiles")
 
 
 def _pid_alive(pid: int) -> bool:

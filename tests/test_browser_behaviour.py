@@ -563,26 +563,36 @@ def test_websocket_traffic_is_captured_with_its_frames():
     which de-natives the API and undermines the stealth the server exists for.
     """
 
-    async def scenario():
-        await _call("new_page", url="https://httpbingo.org/")
-        sent = await _call("evaluate_script", function=(
-            "async () => {"
-            " const ws = new WebSocket('wss://httpbingo.org/websocket/echo');"
-            " await new Promise(r => ws.onopen = r);"
-            " ws.send('audit-one'); ws.send('audit-two');"
-            " await new Promise(r => setTimeout(r, 500));"
-            " ws.close();"
-            " return 'done'; }"
-        ))
-        assert "done" in sent, f"the socket never opened:\n{sent}"
-        await asyncio.sleep(1.5)
+    from websockets.asyncio.server import serve
 
-        listing = await _call("list_network_requests", resource_types=["WebSocket"])
+    async def echo(socket):
+        async for message in socket:
+            await socket.send(message)
+
+    async def scenario():
+        await _call_checked("new_page", url="about:blank")
+        async with serve(echo, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            async with asyncio.timeout(10):
+                sent = await _call_checked("evaluate_script", function=(
+                    "async () => new Promise((resolve, reject) => {"
+                    f" const ws = new WebSocket('ws://127.0.0.1:{port}/websocket/echo');"
+                    " let replies = []; ws.onerror = () => reject(Error('socket failed'));"
+                    " ws.onopen = () => {ws.send('audit-one'); ws.send('audit-two');};"
+                    " ws.onmessage = e => {replies.push(e.data);"
+                    " if (replies.length === 2) {ws.close(); resolve(replies.join(','));}}; })"
+                ))
+                assert "audit-one,audit-two" in sent, sent
+                while True:
+                    listing = await _call_checked("list_network_requests", resource_types=["WebSocket"])
+                    if "2 sent" in listing and "2 recv" in listing:
+                        break
+                    await asyncio.sleep(.05)
         assert "websocket/echo" in listing, f"no socket in the log:\n{listing}"
         assert "101" in listing, f"no handshake status:\n{listing}"
         assert "2 sent" in listing and "2 recv" in listing, f"frames not counted:\n{listing}"
 
-        match = re.search(r"\[(\d+)\] \S+ GET wss://", listing)
+        match = re.search(r"\[(\d+)\] \S+ GET ws://", listing)
         assert match, listing
         detail = await _call("get_network_request", reqid=int(match.group(1)))
         assert "audit-one" in detail and "audit-two" in detail, f"no frame payloads:\n{detail}"
