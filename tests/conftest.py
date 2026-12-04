@@ -11,7 +11,24 @@ import os
 
 import pytest
 
+from nodriver_mcp import server
 from nodriver_mcp.server import mcp
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolated_browser_state(tmp_path_factory):
+    """Keep local test runs and their MCP subprocesses off users' browsers and data."""
+    root = tmp_path_factory.mktemp("nodriver-state")
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("NODRIVER_BROWSER_URL", "NODRIVER_USER_DATA_DIR", "NODRIVER_PROXY"):
+            patch.delenv(name, raising=False)
+        patch.setenv("NODRIVER_STATE_DIR", str(root))
+        for attr, folder in (
+            ("_PROFILES_DIR", "profiles"), ("_SESSIONS_DIR", "sessions"),
+            ("_CAPTURE_ROOT", "captures"), ("_PROFILE_CLAIMS_DIR", "temp-profiles"),
+        ):
+            patch.setattr(server, attr, str(root / folder))
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)
