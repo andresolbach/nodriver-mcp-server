@@ -36,9 +36,9 @@ def _params(tool) -> dict:
 # ---------------------------------------------------------------------------
 
 def test_tool_count(tools):
-    # 68 browser tools + browser_status, which the routing layer consumes and
+    # 70 browser tools + browser_status, which the routing layer consumes and
     # hides from clients.
-    assert len(tools) == 69
+    assert len(tools) == 71
 
 
 def test_tool_names_are_unique(tools):
@@ -56,7 +56,7 @@ def test_no_tool_was_renamed_by_accident(by_name):
         "select_option", "set_checked", "list_frames", "set_proxy",
         "delete_profile", "disable_console_collection", "drag", "emulate",
         "emulate_device", "enable_console_collection", "evaluate_script", "fill",
-        "fill_form", "get_console_message", "get_cookies", "get_local_storage",
+        "fill_form", "find_elements", "mark_network", "get_console_message", "get_cookies", "get_local_storage",
         "get_network_request", "get_page_content", "handle_dialog", "hover",
         "list_console_messages", "list_network_requests", "list_pages",
         "list_profiles", "list_sessions", "load_session", "manage_extensions",

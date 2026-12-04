@@ -14,11 +14,12 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
 from datetime import datetime, timezone
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 import nodriver as uc
 from mcp.server.fastmcp import FastMCP
@@ -321,6 +322,8 @@ async def _get_browser() -> uc.Browser:
             have_browser = False
 
         if not have_browser:
+            _network_markers.clear()
+            _marked_tab_counts.clear()
             if attached:
                 host, port = target
                 try:
@@ -482,25 +485,26 @@ mcp = FastMCP(
         supported Cloudflare checkboxes and needs the optional `nodriver-mcp[cf]` extra.
 
         Reading a page
-          * take_snapshot is the default way to see a page. It returns the accessibility
-            tree as compact text and assigns every element a `uid`. Those uids are what
-            click / fill / hover / drag / upload_file take.
+          * For a known control, use find_elements with its accessible name and role,
+            then use the returned uid with click or fill. Check the context of duplicate
+            matches. For an unfamiliar page, take_snapshot shows the accessibility tree.
           * Use take_screenshot ONLY when you need pixels (layout checks, visual
             regression). It cannot be searched and costs far more than a snapshot.
           * For bulk text or scraping, get_page_content (innerText/HTML) and
             query_selector (CSS) are cheaper than a snapshot and need no uids.
 
         The uid lifecycle
-          uids come from the most recent take_snapshot and are invalidated whenever the
-          page changes. "unknown uid" always means: take a fresh snapshot, then retry.
+          A uid belongs to the tab and element that produced it. After an "unknown uid"
+          error, find the element again or take a fresh snapshot.
 
         Typical flow
-          new_page(url) -> take_snapshot() -> fill(uid, ...) -> click(uid) ->
-          wait_for(["expected text"]) -> take_snapshot()
+          new_page(url) -> find_elements(role="button", name="More results") ->
+          click(uid) -> wait_for(["Results loaded"], include_snapshot=False)
 
-        Waiting
-          Prefer wait_for (text) or wait_for_selector (CSS) over blind retries; both poll
-          until a timeout instead of failing immediately.
+        Observing network traffic
+          Call mark_network before the action, then list_network_requests(since=marker)
+          in the same tab. Pass a relevant request ID to get_network_request for details.
+          The marker shows when a request started; background requests can also appear.
 
         Staying logged in
           The browser starts on a throwaway profile that is deleted on exit. To keep a
@@ -579,9 +583,8 @@ def tool(
 Uid = Annotated[
     str,
     Field(description=(
-        'Element uid from the most recent take_snapshot, e.g. "4_12". uids are '
-        'invalidated whenever the page changes — if you get "unknown uid", take a '
-        "fresh snapshot and retry with the new uid."
+        'Element uid from find_elements or take_snapshot, e.g. "4_12". '
+        'If it becomes stale, look up the element again in the same tab.'
     )),
 ]
 
@@ -689,7 +692,10 @@ _console_handlers: dict[int, tuple] = {}  # tab id -> the handlers we registered
 _named_browser_contexts: dict[str, Any] = {}  # isolated_context name -> BrowserContextID
 _selected_target_id: str | None = None  # target_id chosen via select_page(); honored by _active_tab()
 _request_counter: int = 0  # monotonic id assigned to each collected network request
-_extra_info_pending: dict[str, dict] = {}  # request id -> wire headers that arrived before their record
+_extra_info_pending: dict[tuple[str, str], dict] = {}  # (target, request id) -> early wire headers
+_NETWORK_MARKER_LIMIT = 64
+_network_markers: dict[str, tuple[str, int, int]] = {}  # token -> (target, first seq, tab count)
+_marked_tab_counts: dict[str, int] = {}  # includes evicted requests; only tabs with active markers
 _audit_issues: list[tuple[str, dict]] = []  # (target key, DevTools issue) since that tab's last navigation
 _console_counter: int = 0  # monotonic id assigned to each collected console message
 
@@ -745,10 +751,16 @@ _DEVICE_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
-# Stable uid state for take_snapshot (mirrors chrome-devtools-mcp)
+class _ElementRef(NamedTuple):
+    target: str
+    loader: str
+    backend: int
+
+
+# Stable uids shared by find_elements and take_snapshot.
 _snapshot_id: int = 0
-_unique_id_to_mcp_id: dict[str, str] = {}  # "frameId_backendNodeId" -> stable uid
-_uid_to_backend_node_id: dict[str, int] = {}  # mcp uid -> backend_dom_node_id (for element resolution)
+_unique_id_to_mcp_id: dict[str, str] = {}  # target, frame, loader and backend node -> stable uid
+_uid_to_element: dict[str, _ElementRef] = {}  # only controls actually returned to the caller
 
 # Boolean property mapping (same as chrome-devtools-mcp SnapshotFormatter)
 _BOOL_PROPERTY_MAP: dict[str, str] = {
@@ -809,6 +821,18 @@ def _preserve_on_navigation() -> None:
 # ---------------------------------------------------------------------------
 # Auto-collection for network (console collection is explicit)
 # ---------------------------------------------------------------------------
+def _append_network_request(target: str, record: dict) -> None:
+    global _request_counter
+    record["target"] = target
+    record["seq"] = _request_counter
+    _request_counter += 1
+    if target in _marked_tab_counts:
+        _marked_tab_counts[target] += 1
+    _network_requests.append(record)
+    if len(_network_requests) > 1000:
+        _network_requests.pop(0)
+
+
 async def _auto_enable_network_collection(tab: uc.Tab) -> None:
     """Enable network collection on this tab's current CDP session.
 
@@ -840,7 +864,6 @@ async def _auto_enable_network_collection(tab: uc.Tab) -> None:
     needs_handler = id(tab) not in _network_handler_targets
 
     async def _on_request(event: cdp_net.RequestWillBeSent):
-        global _request_counter
         try:
             # ResourceType is an enum whose str() is "ResourceType.XHR", not
             # "XHR" — storing that made the resource_types filter in
@@ -852,8 +875,7 @@ async def _auto_enable_network_collection(tab: uc.Tab) -> None:
                 # target id): the previous page's issues no longer apply.
                 _audit_issues[:] = [i for i in _audit_issues if i[0] != target]
             post_data = getattr(event.request, "post_data", None)
-            _network_requests.append({
-                "seq": _request_counter,
+            record = {
                 "id": str(event.request_id),
                 "url": event.request.url,
                 "method": event.request.method,
@@ -879,36 +901,36 @@ async def _auto_enable_network_collection(tab: uc.Tab) -> None:
                 "duration_ms": None,
                 "failed": None,
                 "redirect_to": None,
-            })
+            }
             # A redirect arrives as another requestWillBeSent for the SAME request
             # id, carrying the response that caused it. Record where it went, so a
             # 301 chain is visible instead of looking like repeated requests.
             redirect = getattr(event, "redirect_response", None)
             if redirect is not None:
-                for rec in reversed(_network_requests[:-1]):
-                    if rec["id"] == str(event.request_id) and rec["status"] is None:
-                        rec["status"] = getattr(redirect, "status", None)
-                        rec["status_text"] = getattr(redirect, "status_text", "") or ""
-                        rec["redirect_to"] = event.request.url
-                        rec["response_headers"] = {
-                            str(k): str(v) for k, v in dict(getattr(redirect, "headers", None) or {}).items()
-                        }
-                        break
-            _request_counter += 1
-            early = _extra_info_pending.pop(str(event.request_id), None)
+                rec = _latest(event.request_id)
+                if rec is not None:
+                    rec["status"] = getattr(redirect, "status", None)
+                    rec["status_text"] = getattr(redirect, "status_text", "") or ""
+                    rec["redirect_to"] = event.request.url
+                    rec["response_headers"] = {
+                        str(k): str(v) for k, v in dict(getattr(redirect, "headers", None) or {}).items()
+                    }
+            early = _extra_info_pending.pop((target, str(event.request_id)), None)
             if early:
-                _network_requests[-1].update(early)
-            if len(_network_requests) > 1000:
-                _network_requests.pop(0)
+                record.update(early)
+            _append_network_request(target, record)
         except Exception:
             pass
 
     def _latest(request_id: Any) -> dict | None:
         """The most recent record for this request id that is still open."""
         wanted = str(request_id)
-        for rec in reversed(_network_requests):
-            if rec["id"] == wanted and rec.get("redirect_to") is None:
-                return rec
+        target = _target_key(tab)
+        # A navigation in another tab can rotate the record before the response.
+        for batch in (_network_requests, *reversed(_preserved_network_requests)):
+            for rec in reversed(batch):
+                if rec["id"] == wanted and rec["target"] == target and rec.get("redirect_to") is None:
+                    return rec
         return None
 
     # The headers above are the ones the renderer built. Cookie and Set-Cookie,
@@ -921,7 +943,7 @@ async def _auto_enable_network_collection(tab: uc.Tab) -> None:
         if rec is not None and key not in rec:
             rec[key] = values
             return
-        _extra_info_pending.setdefault(str(request_id), {})[key] = values
+        _extra_info_pending.setdefault((_target_key(tab), str(request_id)), {})[key] = values
         while len(_extra_info_pending) > 500:
             _extra_info_pending.pop(next(iter(_extra_info_pending)))
 
@@ -995,11 +1017,8 @@ async def _auto_enable_network_collection(tab: uc.Tab) -> None:
             pass
 
     def _socket(request_id: Any) -> dict | None:
-        wanted = str(request_id)
-        for rec in reversed(_network_requests):
-            if rec["id"] == wanted and rec["type"] == "WebSocket":
-                return rec
-        return None
+        rec = _latest(request_id)
+        return rec if rec is not None and rec["type"] == "WebSocket" else None
 
     def _add_frame(request_id: Any, direction: str, event: Any) -> None:
         rec = _socket(request_id)
@@ -1022,10 +1041,8 @@ async def _auto_enable_network_collection(tab: uc.Tab) -> None:
             rec["frames_dropped"] += 1
 
     async def _on_ws_created(event: cdp_net.WebSocketCreated):
-        global _request_counter
         try:
-            _network_requests.append({
-                "seq": _request_counter,
+            _append_network_request(_target_key(tab), {
                 "id": str(event.request_id),
                 "url": event.url,
                 "method": "GET",
@@ -1037,9 +1054,6 @@ async def _auto_enable_network_collection(tab: uc.Tab) -> None:
                 "frames": [], "frames_sent": 0, "frames_received": 0,
                 "frames_dropped": 0, "closed": False,
             })
-            _request_counter += 1
-            if len(_network_requests) > 1000:
-                _network_requests.pop(0)
         except Exception:
             pass
 
@@ -1646,6 +1660,16 @@ async def _eval_value(tab: uc.Tab, expression: str) -> Any:
     return getattr(remote, "value", None)
 
 
+async def _checked_backend_id(tab: uc.Tab, uid: str) -> int:
+    """Prevent a tab or navigation change from retargeting a saved node id."""
+    ref = _uid_to_element.get(uid)
+    if ref is None or ref.target != _target_key(tab):
+        raise ValueError(f"Unknown uid '{uid}'. Repeat find_elements or take_snapshot in this tab.")
+    if ref.loader and not any(f["loader_id"] == ref.loader for f in await _frame_list(tab)):
+        raise ValueError(f"Unknown uid '{uid}'. The document changed; repeat find_elements or take_snapshot.")
+    return ref.backend
+
+
 async def _resolve_uid(tab: uc.Tab, uid: str) -> Any:
     """Resolve a snapshot uid to a CDP remote object for element manipulation.
 
@@ -1653,10 +1677,7 @@ async def _resolve_uid(tab: uc.Tab, uid: str) -> Any:
     """
     import nodriver.cdp.dom as cdp_dom
 
-    backend_node_id = _uid_to_backend_node_id.get(uid)
-    if backend_node_id is None:
-        raise ValueError(f"Unknown uid '{uid}'. Take a new snapshot first.")
-
+    backend_node_id = await _checked_backend_id(tab, uid)
     try:
         result = await tab.send(cdp_dom.resolve_node(
             backend_node_id=cdp_dom.BackendNodeId(backend_node_id)
@@ -1672,10 +1693,7 @@ async def _get_box_model(tab: uc.Tab, uid: str) -> tuple[float, float]:
     """Get the center coordinates of an element by uid."""
     import nodriver.cdp.dom as cdp_dom
 
-    backend_node_id = _uid_to_backend_node_id.get(uid)
-    if backend_node_id is None:
-        raise ValueError(f"Unknown uid '{uid}'. Take a new snapshot first.")
-
+    backend_node_id = await _checked_backend_id(tab, uid)
     try:
         model = await tab.send(cdp_dom.get_box_model(
             backend_node_id=cdp_dom.BackendNodeId(backend_node_id)
@@ -2745,6 +2763,8 @@ async def _stop_browser() -> bool:
                 pass
     _browser = None
     _selected_target_id = None
+    _network_markers.clear()
+    _marked_tab_counts.clear()
     _network_collection_enabled_tabs.clear()
     _console_collection_enabled_tabs.clear()
     _named_browser_contexts.clear()
@@ -3153,7 +3173,7 @@ async def click(
     ] = "report",
     include_snapshot: IncludeSnapshot = False,
 ) -> str:
-    """Click an element addressed by its snapshot uid.
+    """Click an element using its uid from find_elements or take_snapshot.
 
     This is the click you want in almost all cases — prefer it over click_at,
     because a uid survives layout shifts and raw coordinates do not. The element
@@ -3171,12 +3191,12 @@ async def click(
     times out or errors. Every step is bounded at 10s, so a wedged page cannot
     hang the call.
 
-    On "unknown uid", take a fresh take_snapshot and retry with the new uid.
+    On "unknown uid", repeat the lookup in the intended tab before retrying.
     """
     import nodriver.cdp.dom as cdp_dom
 
     tab = await _active_tab()
-    if uid not in _uid_to_backend_node_id:
+    if uid not in _uid_to_element:
         raise ToolFailure(f"Clicking uid={uid}: unknown uid. Take a new snapshot first.")
     try:
         remote_obj = await _as_element(tab, await _resolve_uid(tab, uid))
@@ -3433,11 +3453,11 @@ async def close_browser() -> str:
 async def drag(
     from_uid: Annotated[
         str,
-        Field(description="uid of the element to pick up, from the most recent take_snapshot."),
+        Field(description="uid of the element to pick up, from find_elements or take_snapshot."),
     ],
     to_uid: Annotated[
         str,
-        Field(description="uid of the element to drop onto, from the most recent take_snapshot."),
+        Field(description="uid of the element to drop onto, from find_elements or take_snapshot."),
     ],
     include_snapshot: IncludeSnapshot = False,
 ) -> str:
@@ -3727,7 +3747,7 @@ async def evaluate_script(
     args: Annotated[
         list[str] | None,
         Field(description=(
-            "Element uids from the most recent take_snapshot, resolved to live DOM "
+            "Element uids from find_elements or take_snapshot, resolved to live DOM "
             "nodes and passed as the function's arguments. The first uid is also "
             "bound as `this`. Omit for page-level scripts."
         )),
@@ -3871,7 +3891,7 @@ class FormField(BaseModel):
 
     uid: Annotated[
         str,
-        Field(description="Element uid from the most recent take_snapshot, e.g. \"4_12\"."),
+        Field(description="Element uid from find_elements or take_snapshot, e.g. \"4_12\"."),
     ]
     value: Annotated[
         str,
@@ -4214,12 +4234,9 @@ async def get_network_request(
     them in its buffer — for a long-finished request the entry may still be
     listed while its body is already gone.
     """
-    tab = await _active_tab()
-    # getResponseBody is a Network-domain command: without the domain enabled on
-    # *this* session Chrome holds no body to give back.
-    await _auto_enable_network_collection(tab)
     import nodriver.cdp.network as cdp_net
 
+    tab = await _active_tab()
     if reqid is None:
         if not _network_requests:
             return "No network requests collected."
@@ -4296,7 +4313,18 @@ async def get_network_request(
             suffix = " …(truncated)" if m.get("truncated") else ""
             lines.append(f"    <- {label}{m['data']}{suffix}")
 
+    # CDP request IDs belong to a target; the public reqid belongs to the whole
+    # worker. Switching tabs must never pair one tab's metadata with another's body.
+    target = req.get("target")
+    if target and target != _target_key(tab):
+        browser = await _get_browser()
+        tab = next((candidate for candidate in browser.tabs if _target_key(candidate) == target), None)
+    if tab is not None:
+        await _auto_enable_network_collection(tab)
+
     try:
+        if tab is None:
+            raise RuntimeError("The tab that made this request is closed.")
         request_body = await tab.send(cdp_net.get_request_post_data(cdp_net.RequestId(req["id"])))
         if request_file_path:
             with open(request_file_path, "w", encoding="utf-8") as f:
@@ -4309,6 +4337,8 @@ async def get_network_request(
             lines.append(f"  Request body: Error — {e}")
 
     try:
+        if tab is None:
+            raise RuntimeError("The tab that made this request is closed.")
         body_result = await tab.send(cdp_net.get_response_body(cdp_net.RequestId(req['id'])))
         body_content = body_result[0]
         is_base64 = body_result[1]
@@ -4549,11 +4579,54 @@ async def disable_console_collection() -> str:
     return "Console collection was already disabled on the current page."
 
 
+@tool(title="Mark network activity", read_only=True)
+async def mark_network() -> str:
+    """Return a token for the selected tab. Call before a UI action, then pass the
+    token as list_network_requests(since=...) to see requests observed afterwards.
+    Background traffic in this tab is included. The newest 64 markers are kept.
+    """
+    tab = await _active_tab()
+    target = _target_key(tab)
+    if not tab.session_id and target:
+        await tab.attach()
+    await _auto_enable_network_collection(tab)
+    session_key = (tab.target_id, tab.session_id)
+    if not target or session_key not in _network_collection_enabled_tabs or id(tab) not in _network_handler_targets:
+        raise ToolFailure(
+            "Network collection is unavailable on the selected tab. Select an open page and retry."
+        )
+
+    if len(_network_markers) >= _NETWORK_MARKER_LIMIT:
+        old_target, _, _ = _network_markers.pop(next(iter(_network_markers)))
+        if not any(marker[0] == old_target for marker in _network_markers.values()):
+            _marked_tab_counts.pop(old_target, None)
+    token = secrets.token_hex(8)
+    _network_markers[token] = (target, _request_counter, _marked_tab_counts.setdefault(target, 0))
+    return token
+
+
+def _compact_request_path(url: str, page_url: str) -> str:
+    from urllib.parse import urlsplit
+
+    try:
+        address = urlsplit(url)
+        if address.scheme not in {"http", "https", "ws", "wss"}:
+            return (address.scheme or "unknown") + ":"
+        host = address.netloc.rsplit("@", 1)[-1]
+        page_host = urlsplit(page_url).netloc.rsplit("@", 1)[-1]
+        path = address.path or "/"
+        if host != page_host:
+            path = f"//{host}{path}"
+        return path if len(path) <= 150 else path[:149] + "…"
+    except ValueError:
+        return "(unparsed URL)"
+
+
 @tool(title="List network requests", read_only=True)
 async def list_network_requests(
     page_size: Annotated[
         int | None,
-        Field(ge=1, description="Maximum number of requests to return. Omit to return all."),
+        Field(ge=1, description="Requests per page. Defaults to 20 with a marker, otherwise all."),
     ] = None,
     page_idx: Annotated[
         int, Field(ge=0, description="0-based page number, used together with page_size.")
@@ -4580,6 +4653,10 @@ async def list_network_requests(
             "the previous 3 navigations. Default false: current page only."
         )),
     ] = False,
+    since: Annotated[
+        str | None,
+        Field(description="Token from mark_network. Return compact rows for this tab, across navigations."),
+    ] = None,
 ) -> str:
     """List the network requests the selected page has made.
 
@@ -4590,15 +4667,25 @@ async def list_network_requests(
     to get_network_request to read the actual response body. That is usually far
     cheaper and more reliable than scraping the rendered DOM.
 
-    Only the most recent 1000 requests are retained, and each URL is truncated
-    to 150 characters in this listing.
+    Each navigation retains up to 1000 requests. With a marker, rows omit URL
+    credentials, queries and fragments. Use get_network_request for full details.
     """
-    if include_preserved_requests:
-        all_reqs = []
-        for batch in _preserved_network_requests:
-            all_reqs.extend(batch)
-        all_reqs.extend(_network_requests)
-        filtered = all_reqs
+    lost = 0
+    if since is not None:
+        tab = await _active_tab()
+        marker = _network_markers.get(since)
+        if marker is None:
+            raise ToolFailure("Unknown or expired network marker. Call mark_network before the next action.")
+        target, first_seq, start_count = marker
+        if target != _target_key(tab):
+            raise ToolFailure("This network marker belongs to a different tab. Select the original tab.")
+        filtered = [
+            r for r in _all_network_requests() if r.get("target") == target and r["seq"] >= first_seq
+        ]
+        lost = _marked_tab_counts[target] - start_count - len(filtered)
+        page_size = page_size or 20
+    elif include_preserved_requests:
+        filtered = _all_network_requests()
     else:
         filtered = list(_network_requests)
 
@@ -4613,6 +4700,15 @@ async def list_network_requests(
         filtered = filtered[start:start + page_size]
 
     lines = [f"Network requests ({len(filtered)} of {total}):"]
+    if since is not None:
+        for req in filtered:
+            path = _compact_request_path(req["url"], tab.target.url or "")
+            lines.append(f"  [{req['seq']}] {_request_outcome(req)} {req['method']} {path}")
+        if (page_idx + 1) * page_size < total:
+            lines.append(f"More: page_idx={page_idx + 1}")
+        if lost:
+            lines.append(f"Incomplete: {lost} request(s) from this tab expired from history before filtering.")
+        return "\n".join(lines)
     for req in filtered:
         lines.append(
             f"  [{req.get('seq', '?')}] {_request_outcome(req)} {req['method']} "
@@ -5352,7 +5448,7 @@ async def take_screenshot(
     uid: Annotated[
         str,
         Field(description=(
-            "Capture just this element, using a uid from the most recent take_snapshot. "
+            "Capture just this element, using a uid from find_elements or take_snapshot. "
             "Cannot be combined with full_page. Empty string captures the page."
         )),
     ] = "",
@@ -5386,9 +5482,7 @@ async def take_screenshot(
     if uid:
         try:
             import nodriver.cdp.dom as cdp_dom
-            backend_node_id = _uid_to_backend_node_id.get(uid)
-            if backend_node_id is None:
-                raise ToolFailure(f"Unknown uid '{uid}'. Take a new snapshot first.")
+            backend_node_id = await _checked_backend_id(tab, uid)
             model = await tab.send(cdp_dom.get_box_model(
                 backend_node_id=cdp_dom.BackendNodeId(backend_node_id)
             ))
@@ -5417,64 +5511,26 @@ async def take_screenshot(
         return f"data:image/{format};base64,{result}"
 
 
-@tool(title="Take page snapshot", read_only=True)
-async def take_snapshot(
-    verbose: Annotated[
-        bool,
-        Field(description=(
-            "Return the complete accessibility tree, including nodes normally filtered "
-            "out as noise and containers that are otherwise collapsed. Much larger — "
-            "use it only when an element you need is missing from the default output."
-        )),
-    ] = False,
-    file_path: Annotated[
-        str,
-        Field(description=(
-            "Write the snapshot to this local path instead of returning it — useful "
-            "for very large pages you intend to search rather than read in full."
-        )),
-    ] = "",
-    include_frames: Annotated[
-        bool,
-        Field(description=(
-            "Also read the page's iframes and splice each one in under the element "
-            "that hosts it. On by default, because Chrome's accessibility tree stops "
-            "at a frame boundary and anything inside an iframe would otherwise be "
-            "invisible. Set false on a page with many frames to keep the output small."
-        )),
-    ] = True,
-) -> str:
-    """Read the page as compact text, with a uid for every element.
+class _AXTree(NamedTuple):
+    nodes: dict[str, Any]
+    children: dict[str, list[str]]
+    roots: list[str]
+    loaders: dict[str, str]
+    unsearched_loaders: set[str]
 
-    This is the primary way to see a page, and the source of the uids that
-    click, fill, hover, drag and upload_file all take. Prefer it over
-    take_screenshot for anything but a genuine visual check: it is searchable,
-    far smaller, and it is what makes interaction possible at all.
 
-    The output is the accessibility tree — roles, names, values and states,
-    indented by nesting — with Chrome-internal and purely presentational nodes
-    filtered out unless `verbose` is set.
-
-    A URL on the same origin as the page is printed relative to it — the root node
-    carries the absolute one, so nothing is lost and a link-dense page costs
-    noticeably less to read.
-
-    uids stay stable across snapshots for elements that did not change, but any
-    page change can invalidate them. Whenever a tool reports "unknown uid", take
-    a fresh snapshot and use the new uid. Output is capped at 200 000 characters.
-
-    Frames are included and marked, so an element inside an iframe gets a uid like
-    any other and click, fill and evaluate_script work on it unchanged.
-
-    For plain page text without uids, get_page_content is cheaper; to find
-    elements by CSS selector, use query_selector.
-    """
-    global _snapshot_id
-    tab = await _active_tab()
+async def _read_ax_tree(tab: uc.Tab, include_frames: bool) -> _AXTree:
+    """Collect Chrome's accessibility nodes, child links, roots and document loaders."""
     import nodriver.cdp.accessibility as cdp_a11y
     import nodriver.cdp.dom as cdp_dom
     import nodriver.cdp.page as cdp_page
 
+    # Pin document generations before fetching nodes. A navigation during the
+    # read may make this result stale, but must never label old controls as new.
+    try:
+        frame_entries = await _frame_list(tab)
+    except Exception:
+        frame_entries = []
     nodes = list(await tab.send(cdp_a11y.get_full_ax_tree()))
 
     # Chrome builds its AXObjectCache lazily, so a snapshot taken the instant a
@@ -5497,13 +5553,6 @@ async def take_snapshot(
     # uids need no special handling: this server disables site isolation, so a
     # child frame's backendNodeIds resolve through the same session, and click,
     # fill and evaluate_script work on them unchanged.
-    # Fetched once and used for two things: splicing frame subtrees in below,
-    # and pinning each frame's document generation for uid stability.
-    try:
-        frame_entries = await _frame_list(tab)
-    except Exception:
-        frame_entries = []
-
     # Which document each node came from. It has to be tracked per node rather
     # than read off the node itself: CDP sets frameId only on the root of a
     # document, so every child would otherwise share one empty key and collide
@@ -5573,14 +5622,30 @@ async def take_snapshot(
         if node.node_id not in nodes_with_parent:
             root_ids.append(node.node_id)
 
-    # --- Stable uid assignment (mirrors chrome-devtools-mcp) ---
+    unsearched = {f["loader_id"] for f in frame_entries[1:]
+                  if f.get("loader_id") and f["frame_id"] not in frame_roots}
+    return _AXTree(node_map, children_map, root_ids, node_loader, unsearched)
+
+
+def _assign_ax_uids(
+    tab: uc.Tab, tree: _AXTree, keep_unsearched: bool = False
+) -> tuple[dict[str, str], dict[str, _ElementRef]]:
+    """Share a stable identity across both the full snapshot and targeted searches."""
+    global _snapshot_id
     _snapshot_id += 1
     id_counter = 0
     uid_map: dict[str, str] = {}
     seen_unique_ids: set[str] = set()
-    new_uid_to_backend: dict[str, int] = {}
+    target = _target_key(tab)
+    # Excluding an iframe from a search should not invalidate an already
+    # returned control inside its still-live document.
+    retained = {
+        uid: ref for uid, ref in _uid_to_element.items()
+        if keep_unsearched and ref.target == target and ref.loader in tree.unsearched_loaders
+    }
+    elements = retained.copy()
 
-    for node in nodes:
+    for node in tree.nodes.values():
         frame_id = str(node.frame_id) if node.frame_id else ""
         backend_id = str(node.backend_dom_node_id) if node.backend_dom_node_id else ""
         # The loader id is what makes this a *document* identity rather than a
@@ -5588,9 +5653,9 @@ async def take_snapshot(
         # document the backendNodeIds the last one used, and a uid the agent is
         # still holding silently retargets onto an unrelated element — a click
         # that reports success and hits the wrong thing.
-        loader_id = node_loader.get(node.node_id, "")
+        loader_id = tree.loaders.get(node.node_id, "")
         has_identity = bool(frame_id or backend_id)
-        unique_id = f"{frame_id}_{loader_id}_{backend_id}"
+        unique_id = f"{target}_{frame_id}_{loader_id}_{backend_id}"
 
         if has_identity and unique_id in _unique_id_to_mcp_id:
             uid_map[node.node_id] = _unique_id_to_mcp_id[unique_id]
@@ -5607,12 +5672,181 @@ async def take_snapshot(
         # Record uid -> backend_node_id mapping for element resolution
         if node.backend_dom_node_id:
             assigned_uid = uid_map[node.node_id]
-            new_uid_to_backend[assigned_uid] = int(node.backend_dom_node_id)
+            elements[assigned_uid] = _ElementRef(target, loader_id, int(node.backend_dom_node_id))
 
     # Clean up stale mappings
-    stale_keys = [k for k in _unique_id_to_mcp_id if k not in seen_unique_ids]
+    stale_keys = [k for k, uid in _unique_id_to_mcp_id.items()
+                  if k not in seen_unique_ids and uid not in retained]
     for k in stale_keys:
         del _unique_id_to_mcp_id[k]
+
+    return uid_map, elements
+
+
+def _ax_text(value: Any) -> str:
+    return " ".join(str(value.value).split()) if value and value.value else ""
+
+
+def _quoted_ax_label(text: str) -> str:
+    if len(text) > 120:
+        text = text[:119] + "…"
+    return json.dumps(text, ensure_ascii=False)
+
+
+_AX_CONTEXT_ROLES = {
+    "dialog", "alertdialog", "form", "region", "navigation", "main",
+    "group", "article", "complementary", "toolbar", "menu", "table", "grid",
+}
+
+
+def _match_context(
+    node_id: str, nodes: dict[str, Any], children: dict[str, list[str]],
+    parents: dict[str, str],
+) -> str:
+    """Prefer a labelled container, otherwise use the preceding sibling heading."""
+    heading = ""
+    scope = ""
+    while node_id in parents:
+        parent_id = parents[node_id]
+        parent = nodes[parent_id]
+        role = _ax_text(parent.role)
+        name = _ax_text(parent.name)
+        if role.casefold() == "iframe":
+            frame = f"iframe {_quoted_ax_label(name)}" if name else "iframe"
+            context = scope or heading
+            return f"{frame} / {context}" if context else frame
+        if not parent.ignored and not scope and name and role.casefold() in _AX_CONTEXT_ROLES:
+            scope = f"{role} {_quoted_ax_label(name)}"
+        if not heading and not scope:
+            for sibling_id in children.get(parent_id, []):
+                if sibling_id == node_id:
+                    break
+                sibling = nodes.get(sibling_id)
+                if sibling and not sibling.ignored and _ax_text(sibling.role) == "heading":
+                    label = _ax_text(sibling.name)
+                    if label:
+                        heading = f"heading {_quoted_ax_label(label)}"
+        node_id = parent_id
+    return scope or heading
+
+
+@tool(title="Find elements by role or name", read_only=True)
+async def find_elements(
+    role: Annotated[str, Field(description="Exact accessibility role, e.g. button, link or textbox.")] = "",
+    name: Annotated[str, Field(description="Accessible name or label, e.g. Save changes.")] = "",
+    exact: Annotated[bool, Field(description="Match the whole name. Set false for a substring.")] = True,
+    limit: Annotated[int, Field(ge=1, le=50, description="Maximum returned matches (1–50).")] = 10,
+    include_frames: Annotated[bool, Field(description="Search iframe contents as well.")] = True,
+) -> str:
+    """Find elements on the selected page and return uids for click, fill and other actions.
+
+    Supply a role, a name or both. Matching ignores case and repeated whitespace.
+    Names come from Chrome's accessibility tree, including ARIA labels. A name-only
+    search omits static text nodes that echo a control. Use role="StaticText" to
+    find those. Results include disabled state and available context. If matches
+    are ambiguous, inspect their context or take_snapshot before acting.
+    """
+    role = role.strip().casefold()
+    name = " ".join(name.split()).casefold()
+    if not role and not name:
+        raise ToolFailure("Supply a role or an accessible name; use take_snapshot for an overview.")
+
+    tab = await _active_tab()
+    tree = await _read_ax_tree(tab, include_frames)
+    nodes, children = tree.nodes, tree.children
+    uids, elements = _assign_ax_uids(tab, tree, keep_unsearched=True)
+    parents = {child: parent for parent, kids in children.items() for child in kids}
+    lines: list[str] = []
+    matched_uids: set[str] = set()
+    total = 0
+    for node_id, node in nodes.items():
+        if node.ignored or not node.backend_dom_node_id:
+            continue
+        node_role = _ax_text(node.role)
+        if node_role in _SKIP_ROLES or (not role and node_role in ("StaticText", "RootWebArea")):
+            continue
+        if role and node_role.casefold() != role:
+            continue
+        node_name = _ax_text(node.name)
+        folded = node_name.casefold()
+        if name and (name not in folded or (exact and name != folded)):
+            continue
+        total += 1
+        if len(lines) >= limit:
+            continue
+        uid = uids[node_id]
+        line = f"uid={uid} {node_role} {_quoted_ax_label(node_name)}"
+        if any(str(getattr(p.name, "value", p.name)) == "disabled"
+               and p.value and p.value.value in (True, "true") for p in (node.properties or [])):
+            line += " [disabled]"
+        context = _match_context(node_id, nodes, children, parents)
+        if context:
+            line += f" in {context}"
+        lines.append(line)
+        matched_uids.add(uid)
+
+    # Keep previously shown, still-live controls addressable across narrow
+    # searches, without publishing any unshown node or retaining stale ids.
+    visible = _uid_to_element.keys() | matched_uids
+    _uid_to_element.clear()
+    _uid_to_element.update({uid: ref for uid, ref in elements.items() if uid in visible})
+    summary = f"{total} match" if total == 1 else f"{total} matches"
+    if total > len(lines):
+        summary += f" (showing {len(lines)}; narrow the role or name)"
+    return "\n".join([summary, *lines])
+
+
+@tool(title="Take page snapshot", read_only=True)
+async def take_snapshot(
+    verbose: Annotated[
+        bool,
+        Field(description=(
+            "Return the complete accessibility tree, including nodes normally filtered "
+            "out as noise and containers that are otherwise collapsed. Much larger — "
+            "use it only when an element you need is missing from the default output."
+        )),
+    ] = False,
+    file_path: Annotated[
+        str,
+        Field(description=(
+            "Write the snapshot to this local path instead of returning it — useful "
+            "for very large pages you intend to search rather than read in full."
+        )),
+    ] = "",
+    include_frames: Annotated[
+        bool,
+        Field(description=(
+            "Also read the page's iframes and splice each one in under the element "
+            "that hosts it. On by default, because Chrome's accessibility tree stops "
+            "at a frame boundary and anything inside an iframe would otherwise be "
+            "invisible. Set false on a page with many frames to keep the output small."
+        )),
+    ] = True,
+) -> str:
+    """Read the page's accessibility tree as compact text, with element uids.
+
+    Use find_elements for a known role or name. Use this overview to discover
+    available controls, roles, names, values and states. Pass a uid to click,
+    fill, hover, drag or upload_file. Repeat the search or snapshot if it goes
+    stale. Unchanged elements keep their uids across searches and snapshots.
+
+    Includes frames and omits presentational nodes by default. Relative links
+    use the root URL as their base. Inline output is capped at 200 000 characters;
+    file_path writes the full snapshot. For plain text, use get_page_content.
+    """
+    tab = await _active_tab()
+    tree = await _read_ax_tree(tab, include_frames)
+    node_map, children_map, root_ids = tree.nodes, tree.children, tree.roots
+
+    # Read the origin before assigning uids, so concurrent calls cannot interleave
+    # their generation and publication while waiting for the browser.
+    try:
+        page_origin = str(await _evaluate_value(tab, "location.origin") or "")
+    except Exception:
+        page_origin = ""
+    if page_origin in ("null", "about:blank"):
+        page_origin = ""
+    uid_map, elements = _assign_ax_uids(tab, tree)
 
     # The global uid -> backend map is published *after* rendering, and only for
     # the uids that actually made it into the output. A uid is a promise that the
@@ -5641,17 +5875,6 @@ async def take_snapshot(
             if kid_role not in _SKIP_ROLES:
                 return None
         return str(node.name.value) if node.name and node.name.value else ""
-
-    # Same-origin links repeat the origin on every line, which measured 7-16% of
-    # the whole snapshot on real pages — the single largest remaining cost after
-    # the text folding above. Printing them relative to the document is lossless:
-    # the root node keeps the absolute URL, so any of them can be reconstructed.
-    try:
-        page_origin = str(await _evaluate_value(tab, "location.origin") or "")
-    except Exception:
-        page_origin = ""
-    if page_origin in ("null", "about:blank"):
-        page_origin = ""
 
     def _repeats_parent_name(node_id: str, parent_name: str) -> bool:
         """Whether a StaticText child only echoes its parent's accessible name.
@@ -5797,9 +6020,9 @@ async def take_snapshot(
         output_parts.append(_format_node(rid, 0))
     snapshot_text = "".join(output_parts)
 
-    _uid_to_backend_node_id.clear()
-    _uid_to_backend_node_id.update(
-        {u: b for u, b in new_uid_to_backend.items() if u in emitted_uids}
+    _uid_to_element.clear()
+    _uid_to_element.update(
+        {uid: ref for uid, ref in elements.items() if uid in emitted_uids}
     )
 
     # file_path is the escape hatch for a page too large to put in the
@@ -5919,7 +6142,7 @@ async def upload_file(
         Field(description=(
             'uid of the file input, or of the button, label or drop zone in front '
             "of it — the real <input type=\"file\"> is resolved from there. Comes "
-            "from the most recent take_snapshot."
+            "from find_elements or take_snapshot."
         )),
     ],
     file_path: Annotated[
@@ -5946,7 +6169,7 @@ async def upload_file(
     tab = await _active_tab()
     import nodriver.cdp.dom as cdp_dom
 
-    if uid not in _uid_to_backend_node_id:
+    if uid not in _uid_to_element:
         raise ToolFailure(f"Unknown uid '{uid}'. Take a new snapshot first.")
     if not os.path.isfile(file_path):
         raise ToolFailure(f"No such file: {file_path}")
@@ -6031,36 +6254,29 @@ async def wait_for(
     timeout: Annotated[
         int, Field(gt=0, description="Maximum wait in milliseconds before giving up.")
     ] = 30000,
+    include_snapshot: Annotated[
+        bool, Field(description="Include the page snapshot on success. Set false for just the matched text.")
+    ] = True,
 ) -> str:
-    """Wait until one of several texts appears on the page, then snapshot it.
+    """Wait for any of the supplied texts to appear in the visible page text.
 
-    The right way to wait after an action that starts loading — far more
-    reliable than guessing a delay, and it returns the moment the text shows up
-    instead of always burning the whole timeout.
-
-    On success the page snapshot is included in the response, so no separate
-    take_snapshot call is needed.
-
-    Polls the visible text twice a second. To wait for an element rather than
-    for wording, use wait_for_selector.
+    After an action, set include_snapshot=False for a short confirmation of which
+    text appeared. Leave it enabled when you also need an updated page overview.
     """
     tab = await _active_tab()
     timeout_s = timeout / 1000
+    expression = (
+        "(() => { const visible = (document.body || document.documentElement || {}).innerText;"
+        f"return visible ? {json.dumps(text)}.findIndex(t => visible.includes(t)) : -1; }})()"
+    )
 
-    start = time.time()
+    start = time.monotonic()
     last_error = ""
-    while time.time() - start < timeout_s:
+    while time.monotonic() - start < timeout_s:
         try:
-            # Get page text content
-            page_text = await _evaluate_value(
-                tab, "(document.body || document.documentElement || {}).innerText || ''"
-            )
-            if page_text:
-                for t in text:
-                    if t in page_text:
-                        # Found — return with snapshot
-                        snapshot = await take_snapshot()
-                        return f"Found text \"{t}\" on page.\n\n{snapshot}"
+            index = await _evaluate_value(tab, expression)
+            if index >= 0:
+                return f'Found text "{text[index]}" on page.' + await _maybe_snapshot(include_snapshot)
         except Exception as e:
             # A crashed renderer, a detached context or an open JS dialog are all
             # very different from "not there yet"; remember why so the timeout can
@@ -6524,7 +6740,7 @@ async def get_computed_styles(
     uid: Annotated[
         str,
         Field(description=(
-            "Element uid from the most recent take_snapshot, as an alternative to "
+            "Element uid from find_elements or take_snapshot, as an alternative to "
             "`selector`. Ignored when `selector` is given."
         )),
     ] = "",
@@ -6561,7 +6777,7 @@ async def get_computed_styles(
         sel = json.dumps(selector)
         expr = f"document.querySelector({sel})"
     else:
-        if uid not in _uid_to_backend_node_id:
+        if uid not in _uid_to_element:
             raise ToolFailure(f"Unknown uid '{uid}'. Take a new snapshot first.")
         try:
             remote_obj = await _resolve_uid(tab, uid)
@@ -6843,14 +7059,14 @@ def _write_bytes(path: str, data: bytes) -> None:
         f.write(data)
 
 
-def _link_captured_body(network_id: str | None, path: str) -> None:
+def _link_captured_body(target: str, network_id: str | None, path: str) -> None:
     """Tell the network log where a request's body went, so the lazy lookup
     (get_network_request) can fall back to it once Chrome has dropped its copy."""
-    if not network_id:
+    if not target or not network_id:
         return
     for batch in (_network_requests, *reversed(_preserved_network_requests)):
         for rec in reversed(batch):
-            if rec.get("id") == network_id and rec.get("redirect_to") is None:
+            if rec.get("target") == target and rec.get("id") == network_id and rec.get("redirect_to") is None:
                 rec["captured_file"] = path
                 return
 
@@ -7011,7 +7227,9 @@ class _BodyCapture:
         kind = info.get("type", "")
         # Registered before arming: a request can be paused the instant Fetch is
         # on, and its handler needs to know what kind of target it came from.
-        self.sessions[session] = {"type": kind, "url": info.get("url", ""), "armed": False}
+        self.sessions[session] = {
+            "target_id": info.get("targetId", ""), "type": kind, "url": info.get("url", ""), "armed": False
+        }
         try:
             await self.send("Fetch.enable", {"patterns": self._patterns()}, session)
             if kind == "page":
@@ -7102,6 +7320,7 @@ class _BodyCapture:
             "mime_type": mime,
             "resource_type": params.get("resourceType", ""),
             "source": self.sessions.get(session, {}).get("type", ""),
+            "target_id": self.sessions.get(session, {}).get("target_id", ""),
             "network_id": params.get("networkId"),
         }
         if request.get("postData"):
@@ -7135,7 +7354,7 @@ class _BodyCapture:
         self.recent.append(entry)
         if len(self.recent) > 200:
             self.recent.pop(0)
-        _link_captured_body(entry.get("network_id"), path)
+        _link_captured_body(entry["target_id"], entry.get("network_id"), path)
 
     def _skip(self, reason: str) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1

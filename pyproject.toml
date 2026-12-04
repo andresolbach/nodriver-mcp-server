@@ -1,7 +1,7 @@
 [project]
 name = "nodriver-mcp"
-version = "2.6.3"
-description = "Chrome automation via nodriver: 70 MCP tools, isolated browsers, configurable profile startup, network capture and passive security checks"
+version = "2.7.0"
+description = "Chrome automation via nodriver: 72 MCP tools, isolated browsers, configurable profile startup, network capture and passive security checks"
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [

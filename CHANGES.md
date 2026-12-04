@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.7.0 — Focused navigation and network results
+
+- `find_elements` finds accessible controls by role and name and returns UIDs
+  for existing actions. Context helps distinguish controls with the same label.
+- `mark_network` and `list_network_requests(since=...)` show requests that
+  started in the marked tab after a chosen point. Request details remain
+  available by ID.
+- `wait_for(include_snapshot=False)` confirms the matched text in a single
+  line. The default still includes a snapshot.
+- `NODRIVER_TOOL_GROUPS` offers smaller navigation and network tool catalogs.
+  Existing configurations continue to expose the full catalog.
+
+Tool count: 70 → 72.
+
 ## 2.6.3 — Chrome startup and session restore
 
 When a newly launched Chrome is slow to expose its debugging endpoint, the
