@@ -1,6 +1,6 @@
 [project]
 name = "nodriver-mcp"
-version = "2.7.0"
+version = "2.7.1"
 description = "Chrome automation via nodriver: 72 MCP tools, isolated browsers, configurable profile startup, network capture and passive security checks"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -23,7 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "mcp>=1.30.0,<2",
+    "mcp>=2.3.0,<3",
     # Chrome 146+ CDP fixes (sameParty removal, localNetworkAccessRequestPolicy
     # rename) that once required the Saber-CC fork are upstream as of 0.50.x.
     # Tested with nodriver 0.50.99 and Chrome 157.

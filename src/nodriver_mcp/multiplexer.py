@@ -34,15 +34,12 @@ import os
 import re
 import sys
 import time
-from datetime import timedelta
 from typing import Any
 
 import mcp.types as types
-from mcp import ClientSession
-from mcp.client.stdio import StdioServerParameters, stdio_client
-from mcp.server.lowlevel import NotificationOptions, Server
-from mcp.server.models import InitializationOptions
-from mcp.server.stdio import stdio_server
+from mcp import Client, StdioServerParameters
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import UnexpectedToolError
 
 from .server import mcp
 
@@ -92,7 +89,7 @@ _STATUS_TIMEOUT_S = 10.0
 _SPAWN_TIMEOUT_S = 60.0
 # A round trip to a worker that is merely idle takes microseconds; this only has
 # to be long enough to tell "busy" from "gone".
-_PING_TIMEOUT_S = 10.0
+_PROBE_TIMEOUT_S = 10.0
 
 # Guard rail against an agent looping on new names until the machine dies. Each
 # extra browser is a Python process plus a full Chrome. Counts the default.
@@ -165,7 +162,7 @@ class _Worker:
     """A non-default browser: a subprocess running server.py, plus its session.
 
     The subprocess is owned by a single asyncio task from spawn to shutdown.
-    stdio_client and ClientSession are anyio context managers whose cancel scopes
+    The SDK client is an async context manager whose cancel scopes
     belong to the task that entered them, so entering them in one tool call and
     exiting them in another would fail at runtime. Keeping the whole lifecycle
     inside `_run` is what lets the worker outlive the call that created it.
@@ -173,7 +170,7 @@ class _Worker:
 
     def __init__(self, name: str) -> None:
         self.name = name
-        self.session: ClientSession | None = None
+        self.session: Client | None = None
         self.ready = asyncio.Event()
         self._stop = asyncio.Event()
         self.error: BaseException | None = None
@@ -209,12 +206,10 @@ class _Worker:
             env={**os.environ, "NODRIVER_BROWSER_NAME": self.name},
         )
         try:
-            async with stdio_client(params, errlog=sys.stderr) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    self.session = session
-                    self.ready.set()
-                    await self._stop.wait()
+            async with Client(params, cache=None) as session:
+                self.session = session
+                self.ready.set()
+                await self._stop.wait()
         except BaseException as e:  # noqa: BLE001 - recorded, then surfaced to the caller
             self.error = e
             logger.warning("browser %r worker ended: %r", self.name, e)
@@ -281,7 +276,9 @@ async def _responsive(worker: _Worker) -> bool:
     if not worker.alive or worker.session is None:
         return False
     try:
-        await asyncio.wait_for(worker.session.send_ping(), timeout=_PING_TIMEOUT_S)
+        # Modern MCP removed ping. This uncached request returns an empty list
+        # from our worker without launching Chrome or touching browser state.
+        await asyncio.wait_for(worker.session.list_prompts(), timeout=_PROBE_TIMEOUT_S)
         return True
     except Exception:
         logger.info("browser %r stopped responding; starting a fresh one", worker.name)
@@ -425,27 +422,6 @@ async def _ensure_worker(name: str) -> _Worker:
 # Calling a tool, locally or in a worker, with one result shape
 # ---------------------------------------------------------------------------
 
-def _as_result(raw: Any) -> types.CallToolResult:
-    """Normalise what FastMCP returns into what the protocol sends.
-
-    FastMCP hands back (content, structured) for a tool with an output schema,
-    a bare dict for structured-only, or a plain sequence of blocks. Every tool
-    here declares an output schema, so dropping the structured half would fail
-    validation at the client.
-    """
-    if isinstance(raw, types.CallToolResult):
-        return raw
-    if isinstance(raw, tuple) and len(raw) == 2:
-        content, structured = raw
-        return types.CallToolResult(content=list(content), structuredContent=structured)
-    if isinstance(raw, dict):
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=json.dumps(raw, indent=2))],
-            structuredContent=raw,
-        )
-    return types.CallToolResult(content=list(raw))
-
-
 def _prefix_notice(result: types.CallToolResult, notice: str) -> types.CallToolResult:
     """Put a line in front of a tool's own text, in BOTH halves of the result.
 
@@ -453,7 +429,7 @@ def _prefix_notice(result: types.CallToolResult, notice: str) -> types.CallToolR
     structuredContent["result"] and never sees an extra content block. Adding
     the notice to only one half means nobody reads it.
     """
-    structured = result.structuredContent
+    structured = result.structured_content
     if isinstance(structured, dict) and isinstance(structured.get("result"), str):
         structured["result"] = f"{notice}\n{structured['result']}"
     for block in result.content:
@@ -466,7 +442,7 @@ def _prefix_notice(result: types.CallToolResult, notice: str) -> types.CallToolR
 
 def _error(text: str) -> types.CallToolResult:
     return types.CallToolResult(
-        content=[types.TextContent(type="text", text=text)], isError=True
+        content=[types.TextContent(type="text", text=text)], is_error=True
     )
 
 
@@ -475,15 +451,12 @@ def _text(result: types.CallToolResult) -> str:
 
 
 async def _call_local(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-    """Run a tool against the browser living in this process.
-
-    The exception is reported as-is. FastMCP already raises ToolError with an
-    "Error executing tool <name>:" prefix, so adding one here produced that
-    sentence twice — on the default browser only, which is precisely where
-    nothing was supposed to change.
-    """
+    """Preserve the SDK tool result and report local failures on the wire."""
     try:
-        return _as_result(await mcp.call_tool(name, arguments))
+        return await mcp.call_tool(name, arguments)
+    except UnexpectedToolError as exc:
+        logger.exception("Unexpected failure in tool %r", name)
+        return _error(str(exc))
     except Exception as e:  # noqa: BLE001 - reported to the caller, never fatal here
         return _error(str(e))
 
@@ -499,7 +472,7 @@ async def _call_worker(
     worker.last_used = time.time()
     try:
         return await worker.session.call_tool(
-            name, arguments, read_timeout_seconds=timedelta(seconds=_CALL_TIMEOUT_S)
+            name, arguments, read_timeout_seconds=_CALL_TIMEOUT_S
         )
     except Exception as e:  # noqa: BLE001 - reported to the caller, never fatal here
         return _error(f"[browser {worker.name!r}] {name} failed: {e}")
@@ -524,9 +497,9 @@ _LIST_BROWSERS = types.Tool(
         "because no tool has needed one yet or because close_browser was called. "
         "The next call relaunches it."
     ),
-    inputSchema={"type": "object", "properties": {}},
+    input_schema={"type": "object", "properties": {}},
     annotations=types.ToolAnnotations(
-        title="List browsers", readOnlyHint=True, openWorldHint=False
+        title="List browsers", read_only_hint=True, open_world_hint=False
     ),
 )
 
@@ -545,7 +518,7 @@ _SHUTDOWN_BROWSER = types.Tool(
         "to with use_running_browser is only detached from, never closed: it "
         "belongs to the user."
     ),
-    inputSchema={
+    input_schema={
         "type": "object",
         "properties": {
             "browser": {
@@ -556,7 +529,7 @@ _SHUTDOWN_BROWSER = types.Tool(
         },
     },
     annotations=types.ToolAnnotations(
-        title="Shut down a browser", destructiveHint=True, idempotentHint=True
+        title="Shut down a browser", destructive_hint=True, idempotent_hint=True
     ),
 )
 
@@ -578,10 +551,10 @@ async def _accepted_args(name: str) -> set[str] | None:
     if not _ACCEPTED_ARGS:
         try:
             for tool in await mcp.list_tools():
-                schema = tool.inputSchema or {}
+                schema = tool.input_schema or {}
                 _ACCEPTED_ARGS[tool.name] = set((schema.get("properties") or {}).keys())
             for tool in (_LIST_BROWSERS, _SHUTDOWN_BROWSER):
-                schema = tool.inputSchema or {}
+                schema = tool.input_schema or {}
                 _ACCEPTED_ARGS[tool.name] = set((schema.get("properties") or {}).keys())
         except Exception as e:  # noqa: BLE001 - never block a call over this
             logger.warning("could not read tool schemas for argument checking: %r", e)
@@ -591,14 +564,14 @@ async def _accepted_args(name: str) -> set[str] | None:
 
 def _decorate(tool: types.Tool) -> types.Tool:
     """Pass a tool through with the `browser` selector added."""
-    schema = copy.deepcopy(tool.inputSchema) or {"type": "object", "properties": {}}
+    schema = copy.deepcopy(tool.input_schema) or {"type": "object", "properties": {}}
     schema.setdefault("type", "object")
     schema.setdefault("properties", {})["browser"] = {
         "type": "string",
         "default": DEFAULT_BROWSER,
         "description": _BROWSER_PARAM_DESCRIPTION,
     }
-    return tool.model_copy(update={"inputSchema": schema})
+    return tool.model_copy(update={"input_schema": schema})
 
 
 async def _status(name: str) -> dict[str, Any] | None:
@@ -612,7 +585,7 @@ async def _status(name: str) -> dict[str, Any] | None:
     if name == DEFAULT_BROWSER:
         base: dict[str, Any] = {"browser": name, "runs_in": "the server process"}
         result = await _call_local("browser_status", {})
-        if result.isError:
+        if result.is_error:
             return {**base, "error": _text(result)}
         return {**base, **json.loads(_text(result))}
 
@@ -658,10 +631,6 @@ def _instructions() -> str:
     return f"{(mcp.instructions or '').strip()}\n\n{_MULTI_BROWSER_INSTRUCTIONS}"
 
 
-app: Server = Server("nodriver-mcp", instructions=_instructions())
-
-
-@app.list_tools()
 async def list_tools() -> list[types.Tool]:
     """Read from the local server, so no subprocess starts just to be listed."""
     return await _tool_catalog(_ENABLED_TOOLS)
@@ -675,38 +644,6 @@ async def _tool_catalog(enabled: frozenset[str] | None) -> list[types.Tool]:
     return [*tools, _LIST_BROWSERS, _SHUTDOWN_BROWSER]
 
 
-# Resources and prompts are forwarded rather than dropped. FastMCP registers
-# these handlers whether or not anything is defined, so the server used to
-# advertise both capabilities and answer with an empty list. Serving only tools
-# here would turn that into "Method not found" for any client that probes —
-# a regression nobody asked for, in exchange for nothing.
-
-@app.list_resources()
-async def list_resources() -> list[types.Resource]:
-    return await mcp.list_resources()
-
-
-@app.list_resource_templates()
-async def list_resource_templates() -> list[types.ResourceTemplate]:
-    return await mcp.list_resource_templates()
-
-
-@app.read_resource()
-async def read_resource(uri: types.AnyUrl):
-    return await mcp.read_resource(uri)
-
-
-@app.list_prompts()
-async def list_prompts() -> list[types.Prompt]:
-    return await mcp.list_prompts()
-
-
-@app.get_prompt()
-async def get_prompt(name: str, arguments: dict[str, str] | None) -> types.GetPromptResult:
-    return await mcp.get_prompt(name, arguments)
-
-
-@app.call_tool(validate_input=False)
 async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
     """Route one tool call to the browser it named.
 
@@ -786,7 +723,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResul
                         "call starts a fresh Chrome.\n" + _text(result)
                     ),
                 )],
-                isError=result.isError,
+                is_error=result.is_error,
             )
         # Under the same lock as the spawn. Popping without it raced a first
         # call: the name was invisible until start() returned, so this answered
@@ -832,7 +769,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResul
     except RuntimeError as e:
         return _error(str(e))
     result = await _call_worker(worker, name, args)
-    if was_new and not result.isError:
+    if was_new and not result.is_error:
         result = _prefix_notice(result, (
             f"[Started a new browser {target!r}: it has its own Chrome, profile "
             "and cookies, and began with no tabs. If you meant one that is "
@@ -841,30 +778,42 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResul
     return result
 
 
+class _BrowserRouter(MCPServer):
+    """Route browser tools while forwarding the single-browser resource and prompt catalog."""
+
+    async def list_tools(self):
+        return await list_tools()
+
+    async def call_tool(self, name, arguments, context=None):
+        return await call_tool(name, arguments)
+
+    async def list_resources(self):
+        return await mcp.list_resources()
+
+    async def list_resource_templates(self):
+        return await mcp.list_resource_templates()
+
+    async def read_resource(self, uri, context=None):
+        return await mcp.read_resource(uri, context)
+
+    async def list_prompts(self):
+        return await mcp.list_prompts()
+
+    async def get_prompt(self, name, arguments=None, context=None):
+        return await mcp.get_prompt(name, arguments, context)
+
+
 async def _serve() -> None:
-    async with stdio_server() as (read, write):
-        reaper = asyncio.create_task(_reaper(), name="nodriver-browser-reaper")
+    reaper = asyncio.create_task(_reaper(), name="nodriver-browser-reaper")
+    try:
+        await app.run_stdio_async()
+    finally:
+        reaper.cancel()
         try:
-            await app.run(
-                read,
-                write,
-                InitializationOptions(
-                    server_name="nodriver-mcp",
-                    server_version=_version(),
-                    capabilities=app.get_capabilities(
-                        notification_options=NotificationOptions(),
-                        experimental_capabilities={},
-                    ),
-                    instructions=_instructions(),
-                ),
-            )
-        finally:
-            reaper.cancel()
-            try:
-                await reaper
-            except (asyncio.CancelledError, Exception):
-                pass
-            await _shutdown_everything()
+            await reaper
+        except (asyncio.CancelledError, Exception):
+            pass
+        await _shutdown_everything()
 
 
 async def _shutdown_everything() -> None:
@@ -896,6 +845,9 @@ def _version() -> str:
         return version("nodriver-mcp")
     except Exception:
         return "unknown"
+
+
+app = _BrowserRouter("nodriver-mcp", version=_version(), instructions=_instructions(), subscriptions=False)
 
 
 def main() -> None:

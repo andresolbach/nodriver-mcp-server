@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.7.1 — MCP Python SDK 2
+
+The server and its browser workers use MCP Python SDK 2.3.0. The release
+retains the 72-tool catalog and supports existing stdio clients. The lockfile
+updates pytest to 9.2.0 and optional OpenCV to 5.1.0.95. CI and release
+workflows use setup-uv 10.4.2.
+
 ## 2.7.0 — Focused navigation and network results
 
 - `find_elements` finds accessible controls by role and name and returns UIDs

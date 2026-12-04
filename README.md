@@ -107,7 +107,7 @@ The automated suite runs schema, documentation and behavior checks plus real-bro
 | Google Chrome | any recent stable | 157.0.8103.52 |
 | Operating system | Windows / macOS / Linux | Windows 11 |
 | `nodriver` | >= 0.50.99 | 0.50.99 |
-| `mcp` (MCP SDK) | >= 1.30.0, < 2 | 1.30.0 |
+| `mcp` (MCP SDK) | >= 2.3.0, < 3 | 2.3.0 |
 | `pillow` | >= 13.0.0 | 13.0.0 |
 | `tomli-w` | >= 1.0.0 | 1.2.0 |
 
@@ -357,7 +357,7 @@ The project supports all three. Browser integration tests run on Windows 11 with
 
 ## Changelog
 
-See [CHANGES.md](https://github.com/andresolbach/nodriver-mcp-server/blob/main/CHANGES.md). Version 2.6.0 adds per-profile startup modes, fixes graceful browser shutdown and tab restoration, and updates nodriver to 0.50.99. Existing network capture, passive security checks and isolated browser sessions remain available.
+Version 2.7.1 uses MCP Python SDK 2.3.0 and supports both legacy and modern stdio clients. [Full changelog](https://github.com/andresolbach/nodriver-mcp-server/blob/main/CHANGES.md).
 
 ## Credits
 

@@ -20,7 +20,7 @@ import re
 
 import pytest
 
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 
 from nodriver_mcp.server import mcp
 
@@ -38,13 +38,7 @@ async def _call(tool, /, **arguments) -> str:
         # A failing tool raises now, so that the routing layer can mark the
         # result isError. The text is the same; these tests still assert on it.
         return str(e)
-    if isinstance(result, tuple):
-        result = result[0]
-    if isinstance(result, dict):
-        return str(result.get("result", result))
-    return "\n".join(
-        getattr(block, "text", "") for block in result if getattr(block, "text", None)
-    )
+    return "\n".join(block.text for block in result.content if block.type == "text")
 
 
 async def _probe(expression: str):

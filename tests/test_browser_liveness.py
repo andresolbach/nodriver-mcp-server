@@ -161,3 +161,15 @@ def test_unready_chrome_is_reaped_on_cancel_or_timeout(tmp_path, monkeypatch, ca
     process.terminate.assert_called_once()
     process.wait.assert_awaited_once()
     assert sentinel.read_text() == "keep"
+
+
+def test_startup_failure_reaches_the_mcp_client(monkeypatch):
+    from nodriver_mcp import multiplexer
+
+    async def unavailable():
+        raise server._ChromeStartupTimeout("Chrome did not expose its debugging endpoint.")
+
+    monkeypatch.setattr(server, "_get_browser", unavailable)
+    result = asyncio.run(multiplexer.call_tool("list_pages", {}))
+    assert result.is_error
+    assert "debugging endpoint" in multiplexer._text(result)

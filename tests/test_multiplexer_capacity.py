@@ -92,7 +92,7 @@ def test_closing_a_browser_that_was_never_opened_is_a_no_op():
 
         assert "Refusing to open" not in text, text
         assert "nothing to close" in text
-        assert not result.isError, "cleanup reported as an error"
+        assert not result.is_error, "cleanup reported as an error"
         assert "never-opened" not in mux._workers, "teardown created a browser"
 
     asyncio.run(scenario())
@@ -229,7 +229,7 @@ def test_an_unknown_argument_is_refused_rather_than_dropped():
         result = await mux.call_tool("block_resources", {"resource_types": ["image"]})
         text = mux._text(result)
 
-        assert result.isError, f"a malformed call was reported as success:\n{text}"
+        assert result.is_error, f"a malformed call was reported as success:\n{text}"
         assert "resource_types" in text, text
         # It has to name the argument that does exist, or the agent guesses again.
         assert "types" in text, text
@@ -244,7 +244,7 @@ def test_a_correct_call_is_untouched():
     async def scenario():
         for args in ({}, {"browser": "default"}):
             result = await mux.call_tool("list_browsers", dict(args))
-            assert not result.isError, mux._text(result)
+            assert not result.is_error, mux._text(result)
 
     asyncio.run(scenario())
 
@@ -266,7 +266,7 @@ def test_a_failing_tool_is_marked_as_an_error():
         result = await mux.call_tool("emulate_device", {"device": "nokia_3310"})
         text = mux._text(result)
 
-        assert result.isError, f"a failed call was reported as success:\n{text}"
+        assert result.is_error, f"a failed call was reported as success:\n{text}"
         # And the reason still has to be readable, not swallowed by the flag.
         assert "nokia_3310" in text, text
         assert "pixel_7" in text, "the failure must name the presets that do exist"
@@ -280,6 +280,6 @@ def test_a_succeeding_tool_is_not_marked_as_an_error():
 
     async def scenario():
         result = await mux.call_tool("list_browsers", {})
-        assert not result.isError, mux._text(result)
+        assert not result.is_error, mux._text(result)
 
     asyncio.run(scenario())

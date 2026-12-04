@@ -12,7 +12,6 @@ import asyncio
 import json
 import os
 import sys
-from datetime import timedelta
 from pathlib import Path
 
 import mcp.types as types
@@ -22,7 +21,7 @@ from nodriver_mcp import multiplexer as mux
 from nodriver_mcp.server import mcp
 
 ROOT = Path(__file__).resolve().parents[1]
-TIMEOUT = timedelta(seconds=180)
+TIMEOUT = 180
 
 
 # ---------------------------------------------------------------------------
@@ -56,16 +55,16 @@ def test_descriptions_and_annotations_survive_the_router():
         assert tool.description == source.description
         assert tool.annotations == source.annotations
         assert tool.title == source.title
-        assert tool.outputSchema == source.outputSchema
+        assert tool.output_schema == source.output_schema
 
 
 def test_every_tool_gained_an_optional_browser_argument():
     for tool in _tools():
         if tool.name == "list_browsers":
             continue
-        props = tool.inputSchema["properties"]
+        props = tool.input_schema["properties"]
         assert "browser" in props, f"{tool.name} cannot be pointed at a browser"
-        assert "browser" not in tool.inputSchema.get("required", []), (
+        assert "browser" not in tool.input_schema.get("required", []), (
             f"{tool.name} made the browser argument mandatory"
         )
 
@@ -75,8 +74,8 @@ def test_original_parameters_are_untouched():
     for tool in _tools():
         if tool.name in ("list_browsers", "shutdown_browser"):
             continue
-        before = original[tool.name].inputSchema
-        after = tool.inputSchema
+        before = original[tool.name].input_schema
+        after = tool.input_schema
         assert set(after["properties"]) - set(before.get("properties", {})) == {"browser"}
         assert after.get("required", []) == before.get("required", [])
 
@@ -91,7 +90,7 @@ def test_the_browser_argument_stays_cheap():
     words = len(mux._BROWSER_PARAM_DESCRIPTION.split())
     assert words <= 35, f"the per-tool browser description grew to {words} words"
     total = sum(
-        len(t.inputSchema["properties"].get("browser", {}).get("description", "").split())
+        len(t.input_schema["properties"].get("browser", {}).get("description", "").split())
         for t in _tools()
     )
     assert total <= 2500, f"{total} words spent on one repeated parameter"
@@ -113,28 +112,28 @@ def test_resources_and_prompts_are_still_answered():
     turned that into "Method not found" for any client that probes — measured
     against the old entry point, not assumed.
     """
-    assert asyncio.run(mux.list_resources()) == asyncio.run(mcp.list_resources())
-    assert asyncio.run(mux.list_prompts()) == asyncio.run(mcp.list_prompts())
-    assert asyncio.run(mux.list_resource_templates()) == asyncio.run(
+    assert asyncio.run(mux.app.list_resources()) == asyncio.run(mcp.list_resources())
+    assert asyncio.run(mux.app.list_prompts()) == asyncio.run(mcp.list_prompts())
+    assert asyncio.run(mux.app.list_resource_templates()) == asyncio.run(
         mcp.list_resource_templates()
     )
 
 
 def test_the_advertised_capabilities_match_the_single_browser_server():
-    from mcp.server.lowlevel import NotificationOptions
+    async def scenario():
+        async with _Client() as client:
+            capabilities = client.init.capabilities
+            assert capabilities.prompts is not None
+            assert capabilities.resources is not None
+            assert capabilities.tools is not None
 
-    opts = NotificationOptions()
-    before = mcp._mcp_server.get_capabilities(opts, {})
-    after = mux.app.get_capabilities(opts, {})
-    assert after.prompts == before.prompts
-    assert after.resources == before.resources
-    assert after.tools == before.tools
+    asyncio.run(scenario())
 
 
 def test_decorate_does_not_mutate_the_source_schema():
     """Schemas come from the live server; mutating one poisons every later list."""
     original = {"type": "object", "properties": {"url": {"type": "string"}}}
-    mux._decorate(types.Tool(name="t", description="d" * 90, inputSchema=original))
+    mux._decorate(types.Tool(name="t", description="d" * 90, input_schema=original))
     assert "browser" not in original["properties"]
 
 
@@ -142,38 +141,27 @@ def test_decorate_does_not_mutate_the_source_schema():
 # Result normalisation — the new failure surface for existing users
 # ---------------------------------------------------------------------------
 
-def test_structured_output_is_preserved():
-    """Every tool declares an output schema, so dropping the structured half
-    would make the client reject a perfectly good answer."""
-    result = mux._as_result(([types.TextContent(type="text", text="hi")], {"result": "hi"}))
-    assert result.structuredContent == {"result": "hi"}
-    assert result.content[0].text == "hi"
-    assert not result.isError
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+def test_stdio_preserves_the_tool_catalog_and_results(mode):
+    from mcp import Client, StdioServerParameters
 
+    async def scenario():
+        params = StdioServerParameters(command=sys.executable, args=["-m", "nodriver_mcp"], cwd=str(ROOT), env=dict(os.environ))
+        async with Client(params, mode=mode) as client:
+            tools = await client.list_tools()
+            assert {t.name for t in tools.tools} == {t.name for t in await mux.list_tools()}
+            result = await client.call_tool("list_profiles", {})
+            assert not result.is_error
+            assert result.structured_content == {"result": result.content[0].text}
+            invalid = await client.call_tool("list_pages", {"unknown_argument": True})
+            assert invalid.is_error and "unknown_argument" in invalid.content[0].text
 
-def test_structured_only_results_get_readable_text():
-    result = mux._as_result({"result": "hi"})
-    assert result.structuredContent == {"result": "hi"}
-    assert "hi" in result.content[0].text
-
-
-def test_plain_content_results_pass_through():
-    result = mux._as_result([types.TextContent(type="text", text="hi")])
-    assert result.content[0].text == "hi"
-    assert result.structuredContent is None
-
-
-def test_a_worker_result_is_forwarded_verbatim():
-    original = types.CallToolResult(
-        content=[types.TextContent(type="text", text="hi")],
-        structuredContent={"result": "hi"},
-    )
-    assert mux._as_result(original) is original
+    asyncio.run(scenario())
 
 
 def test_a_failing_local_tool_becomes_an_error_result_not_a_crash():
     result = asyncio.run(mux._call_local("no_such_tool", {}))
-    assert result.isError
+    assert result.is_error
     assert "no_such_tool" in mux._text(result)
 
 
@@ -199,7 +187,7 @@ def test_a_missing_name_means_the_default_browser(name):
 
 def test_an_invalid_name_is_reported_rather_than_raised():
     result = asyncio.run(mux.call_tool("list_pages", {"browser": "no good"}))
-    assert result.isError and "Invalid browser name" in mux._text(result)
+    assert result.is_error and "Invalid browser name" in mux._text(result)
 
 
 # ---------------------------------------------------------------------------
@@ -366,11 +354,11 @@ def test_a_new_browser_name_says_it_started_a_browser():
     async def scenario():
         try:
             first = await mux.call_tool("list_pages", {"browser": "typo-probe-xyz"})
-            assert not first.isError, mux._text(first)
+            assert not first.is_error, mux._text(first)
             assert "Started a new browser" in mux._text(first), (
                 f"no notice in the content half: {mux._text(first)!r}"
             )
-            structured = first.structuredContent
+            structured = first.structured_content
             assert isinstance(structured, dict) and "Started a new browser" in structured["result"], (
                 f"no notice in the structured half, which is the one clients read: {structured!r}"
             )

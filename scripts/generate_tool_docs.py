@@ -101,11 +101,11 @@ def _hints(tool) -> str:
     if not ann:
         return ""
     flags = []
-    if ann.readOnlyHint:
+    if ann.read_only_hint:
         flags.append("read-only")
-    if ann.destructiveHint:
+    if ann.destructive_hint:
         flags.append("destructive")
-    if ann.idempotentHint:
+    if ann.idempotent_hint:
         flags.append("idempotent")
     return f"  \n<sub>{' · '.join(flags)}</sub>" if flags else ""
 
@@ -139,7 +139,7 @@ def render(tools) -> str:
             if tool is None:
                 raise SystemExit(f"docs list an unknown tool: {name}")
             seen.add(name)
-            schema = tool.inputSchema or {}
+            schema = tool.input_schema or {}
             props = schema.get("properties", {})
             required = set(schema.get("required", []))
 

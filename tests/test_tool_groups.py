@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
 from nodriver_mcp import multiplexer as mux
 
@@ -44,7 +45,7 @@ def test_combining_groups_deduplicates_names():
 def test_excluded_tool_is_rejected_before_browser_selection(monkeypatch):
     monkeypatch.setattr(mux, "_ENABLED_TOOLS", mux._select_tools("network"))
     result = asyncio.run(mux.call_tool("click", {"browser": "not a valid name"}))
-    assert result.isError and "tools/list" in mux._text(result)
+    assert result.is_error and "tools/list" in mux._text(result)
 
 
 def test_included_tool_routes_to_the_existing_handler(monkeypatch):
@@ -53,8 +54,8 @@ def test_included_tool_routes_to_the_existing_handler(monkeypatch):
 
     async def record(name, arguments):
         seen.append((name, arguments))
-        return mux._as_result({"result": "known tab"})
+        return CallToolResult(content=[TextContent(type="text", text="known tab")])
 
     monkeypatch.setattr(mux, "_call_local", record)
     result = asyncio.run(mux.call_tool("list_pages", {"browser": "default"}))
-    assert not result.isError and seen == [("list_pages", {})]
+    assert not result.is_error and seen == [("list_pages", {})]
